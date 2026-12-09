@@ -667,7 +667,7 @@ class BioRuinWorld {
         isAds = !isAds
     }
 
-    fun toggleCrouch() = synchronized(lock) {
+    fun toggleCrouch(): Unit = synchronized(lock) {
         if (isRolling || isJumping) return
         isCrouching = !isCrouching
         // Physical impulse to survivor backpack when dropping into or rising from tactical crouch!
@@ -675,7 +675,7 @@ class BioRuinWorld {
     }
 
     /** Triggers pure 1:1 3-phase KinemIQ Jump (Jump_take_off -> Jump_in_the_air -> Jump_landing)! */
-    fun triggerJump() = synchronized(lock) {
+    fun triggerJump(): Unit = synchronized(lock) {
         if (isPaused || isGameOver || isRolling || jumpPhase != JumpPhase.NONE || playerY > 0.03f) return
         isCrouching = false
         isJumping = true
@@ -690,7 +690,7 @@ class BioRuinWorld {
      * Triggers exact 1:1 KinemIQ Dodge Roll (1.43s, 2.10m native Root Motion curve) strictly in
      * the EXACT direction the camera is facing!
      */
-    fun triggerRoll() = synchronized(lock) {
+    fun triggerRoll(): Unit = synchronized(lock) {
         if (isPaused || isGameOver || isRolling || jumpPhase != JumpPhase.NONE || playerY > 0.03f) return
         if (rollCooldown > 0f || stamina < rollStaminaCost) return
 
@@ -724,7 +724,7 @@ class BioRuinWorld {
         isManualFiring = firing
     }
 
-    fun selectWeapon(weapon: WeaponType) = synchronized(lock) {
+    fun selectWeapon(weapon: WeaponType): Unit = synchronized(lock) {
         if (activeWeapon == weapon && pendingWeapon == null) return
         if (pendingWeapon == weapon) return
         // Launch smooth TLOU animated holster/sling -> swap -> draw choreography!
@@ -736,7 +736,7 @@ class BioRuinWorld {
         backpackSpringX.impulse(-1.8f)
     }
 
-    fun triggerReload() = synchronized(lock) {
+    fun triggerReload(): Unit = synchronized(lock) {
         if (isReloading || isGameOver) return
         val curMag = magAmmo[activeWeapon] ?: 0
         val curRes = reserveAmmo[activeWeapon] ?: 0
@@ -857,7 +857,7 @@ class BioRuinWorld {
     }
 
     /** Fixed-step Godot _physicsProcess(delta) executed on GL thread. */
-    fun step(rawDt: Float, aspect: Float) = synchronized(lock) {
+    fun step(rawDt: Float, aspect: Float): Unit = synchronized(lock) {
         val dt = rawDt.coerceIn(0.001f, 0.05f)
         worldTime += dt
 
