@@ -37,6 +37,7 @@ class BioRuinRenderer(
     private lateinit var bloodDecalShader: BloodDecalShader
     private lateinit var skinnedHeroShader: SkinnedHeroShader
     private lateinit var heroSkeleton: HeroSkeleton24B
+    private lateinit var zombieSkeleton: ZombieSkeleton24B
     private lateinit var animator: HumanoidAnimator
 
     private var aspectRatio = 16f / 9f
@@ -240,6 +241,7 @@ class BioRuinRenderer(
         textures = TextureAtlasManager(context).also {
             it.preloadAll()
             it.preloadVelikanTextures(56)
+            it.preloadZombieSoldierTextures()
         }
         shader = PbrShaderProgram()
         shader.initRoadInstancing(meshLoader.getMesh(MeshId.GROUND_TILE))
@@ -248,7 +250,9 @@ class BioRuinRenderer(
         skinnedHeroShader = SkinnedHeroShader()
         val heroSkinnedMesh = skinnedMeshLoader.load("models/velikan_hero_24b.skm2")
         val fpsArmsMesh = skinnedMeshLoader.load("models/velikan_fps_arms.skm2")
+        val zombieSoldierMesh = skinnedMeshLoader.load("models/zombie_soldier_24b.skm2")
         heroSkeleton = HeroSkeleton24B(heroSkinnedMesh, fpsArmsMesh, meshLoader, textures, skinnedHeroShader, shader)
+        zombieSkeleton = ZombieSkeleton24B(zombieSoldierMesh, skinnedHeroShader)
         animator = HumanoidAnimator(meshLoader, textures, shader)
         lastFrameNanos = System.nanoTime()
         fpsAccumNanos = 0L
@@ -418,19 +422,14 @@ class BioRuinRenderer(
                 drawSingle(mesh, textures.getTextureId(baseMat.texture), baseMat, st.x, 0f, st.z, st.rotationY, 1f, 1f, 1f, vp, st.hitFlash)
             }
 
-            // 3D. TLOU Articulated Zombies & Brutes (with hit-flinch, headshot snap-back & floor collapse!)
+            // 3D. Giant Armored Brute Bosses (Standard PBR) + 24-Bone Auto-Rigged Zombie Soldiers (Walkers & Runners!)
             val bruteMesh = meshLoader.getMesh(MeshId.ZOMBIE_BRUTE)
             val zombieTex = textures.getTextureId(TextureId.ZOMBIE_INFECTED)
+            var hasVisibleSoldiers = false
             for (i in 0 until world.zombies.size) {
                 val z = world.zombies[i]
                 if (abs(z.x - camX) > 46f || abs(z.z - camZ) > 46f) continue
                 if (!frustum.isSphereVisible(z.x, 1.0f, z.z, 2.0f)) continue
-                val baseMat = when (z.kind) {
-                    ZombieKind.WALKER -> matZombieWalker
-                    ZombieKind.RUNNER -> matZombieRunner
-                    ZombieKind.BRUTE -> matZombieBrute
-                }
-
                 if (z.kind.isBrute) {
                     val hop = if (z.isDying) 0f else abs(sin(z.animPhase)) * 0.09f
                     Matrix.setIdentityM(modelMatrix, 0)
@@ -443,25 +442,46 @@ class BioRuinRenderer(
                     }
                     Matrix.scaleM(modelMatrix, 0, 1.18f, 1.18f, 1.18f)
                     Matrix.multiplyMM(mvpMatrix, 0, vp, 0, modelMatrix, 0)
-                    shader.drawMesh(bruteMesh, zombieTex, baseMat, modelMatrix, mvpMatrix, z.hitFlash)
+                    shader.drawMesh(bruteMesh, zombieTex, matZombieBrute, modelMatrix, mvpMatrix, z.hitFlash)
                 } else {
-                    animator.drawArticulatedZombie(
+                    hasVisibleSoldiers = true
+                }
+            }
+
+            // Batched Single-Bind 3-Map glTF PBR Pass for all visible Zombie Soldier Walkers & Runners!
+            if (hasVisibleSoldiers) {
+                skinnedHeroShader.beginZombieSoldierPass(
+                    mesh = zombieSkeleton.mesh,
+                    albedoTexId = textures.zombieAlbedoTexId,
+                    normalTexId = textures.zombieNormalTexId,
+                    metalRoughTexId = textures.zombieMetalRoughTexId,
+                    vpMatrix = vp,
+                    env = env,
+                    cameraPos = world.camera.eye,
+                    lights = lights,
+                    lightCount = lightCount
+                )
+                for (i in 0 until world.zombies.size) {
+                    val z = world.zombies[i]
+                    if (z.kind.isBrute) continue
+                    if (abs(z.x - camX) > 46f || abs(z.z - camZ) > 46f) continue
+                    if (!frustum.isSphereVisible(z.x, 1.0f, z.z, 2.0f)) continue
+                    zombieSkeleton.drawZombieSoldier(
                         x = z.x,
                         z = z.z,
                         facingDeg = z.facingY,
                         animPhase = z.animPhase,
                         isRunner = z.kind.isRunner,
-                        scale = if (z.kind.isRunner) 0.95f else 1.02f,
+                        scale = if (z.kind.isRunner) 0.96f else 1.02f,
                         hitFlinch = z.hitFlinch,
                         hitZone = z.hitZone,
                         isDying = z.isDying,
                         deathProgress = z.deathProgress,
                         deathStyle = z.deathStyle,
-                        hitFlash = z.hitFlash,
-                        material = baseMat,
-                        vpMatrix = vp
+                        hitFlash = z.hitFlash
                     )
                 }
+                skinnedHeroShader.endZombieSoldierPass()
             }
 
             // 3E. 24-Bone Continuous High-Density GPU-Skinned TLOU Survivor (1 Draw Call + Tangent-Space PBR!)
@@ -493,8 +513,7 @@ class BioRuinRenderer(
                     backpackSwayX = world.backpackSwayX,
                     backpackSwayY = world.backpackSwayY,
                     turnPivotPulse = world.turnPivotPulse,
-                    leftFoot = world.leftFoot,
-                    rightFoot = world.rightFoot,
+                    brakePlantBlend = world.brakePlantBlend,
                     hitFlash = world.playerHitFlash,
                     weapon = world.activeWeapon,
                     env = env,

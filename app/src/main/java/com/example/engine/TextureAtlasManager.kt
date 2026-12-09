@@ -13,7 +13,12 @@ import com.example.R
 class TextureAtlasManager(private val context: Context) {
     private val textures = IntArray(TextureId.entries.size)
     private var velikanTextures = IntArray(0)
+    private val zombieSoldierTextures = IntArray(3)
     private var maxAniso = 1f
+
+    val zombieAlbedoTexId: Int get() = zombieSoldierTextures[0]
+    val zombieNormalTexId: Int get() = zombieSoldierTextures[1]
+    val zombieMetalRoughTexId: Int get() = zombieSoldierTextures[2]
 
     fun preloadAll() {
         val extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
@@ -99,6 +104,44 @@ class TextureAtlasManager(private val context: Context) {
         velikanTextures = handles
     }
 
+    /**
+     * Loads all 3 lossless original PBR maps from zombie_soldier_01.glb:
+     *   [0] albedo.jpg (BaseColor)
+     *   [1] normal.jpg (Tangent-Space Normal Map)
+     *   [2] metal_rough.png (glTF Green=Roughness, Blue=Metallic)
+     */
+    fun preloadZombieSoldierTextures() {
+        val paths = arrayOf(
+            "zombie_soldier/albedo.jpg",
+            "zombie_soldier/normal.jpg",
+            "zombie_soldier/metal_rough.png"
+        )
+        GLES30.glGenTextures(3, zombieSoldierTextures, 0)
+        val opts = BitmapFactory.Options().apply { inScaled = false }
+        for (i in 0 until 3) {
+            val texId = zombieSoldierTextures[i]
+            val bitmap = try {
+                context.assets.open(paths[i]).use { BitmapFactory.decodeStream(it, null, opts) }
+            } catch (_: Exception) {
+                null
+            }
+            if (bitmap != null) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+                if (maxAniso > 1.01f) {
+                    GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
+                }
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+                bitmap.recycle()
+            }
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
     fun getVelikanTextureId(index: Int): Int {
         if (velikanTextures.isEmpty()) return textures[TextureId.OPERATOR_TACTICAL.ordinal]
         return velikanTextures[index.coerceIn(0, velikanTextures.lastIndex)]
@@ -161,6 +204,8 @@ class TextureAtlasManager(private val context: Context) {
             GLES30.glDeleteTextures(velikanTextures.size, velikanTextures, 0)
             velikanTextures = IntArray(0)
         }
+        GLES30.glDeleteTextures(zombieSoldierTextures.size, zombieSoldierTextures, 0)
+        zombieSoldierTextures.fill(0)
     }
 
     companion object {

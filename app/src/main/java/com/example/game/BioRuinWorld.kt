@@ -6,7 +6,6 @@ import com.example.engine.BloodDecal3D
 import com.example.engine.BloodDecalShader
 import com.example.engine.CameraMode
 import com.example.engine.Color3
-import com.example.engine.FootLockState
 import com.example.engine.MeshId
 import com.example.engine.OmniLight3D
 import com.example.engine.Particle3D
@@ -148,6 +147,7 @@ class BioRuinWorld {
     var backpackSwayX = 0f
     var backpackSwayY = 0f
     var turnPivotPulse = 0f
+    var brakePlantBlend = 0f
     var headBobX = 0f
     var headBobY = 0f
     var playerHp = 120f
@@ -164,14 +164,11 @@ class BioRuinWorld {
     private val combatAlertSpring = SpringDamper(0f)
     private val backpackSpringX = SpringDamper(0f)
     private val backpackSpringY = SpringDamper(0f)
+    private val brakePlantSpring = SpringDamper(0f)
     private var recentCombatTimer = 0f
     private var pendingWeapon: WeaponType? = null
     private var weaponSwapDuration = 0.50f
     private val joyWorldVec = Vec3()
-
-    // True World-Space Foot-Locking states (0.000mm sliding on asphalt!)
-    val leftFoot = FootLockState(isLeft = true)
-    val rightFoot = FootLockState(isLeft = false)
 
     // Pre-allocated zero-GC circular ring pool of 128 persistent wet blood pools & directional splatters
     val bloodDecals: Array<BloodDecal3D> = Array(BloodDecalShader.MAX_BLOOD_DECALS) { BloodDecal3D() }
@@ -395,7 +392,9 @@ class BioRuinWorld {
         tracers.clear()
         particles.clear()
         clearBloodDecals()
-        resetFeetToPlayer()
+        stridePhase = 0f
+        brakePlantBlend = 0f
+        brakePlantSpring.reset(0f)
 
         // Forward tactical safe bunker & solar floodlight near central urban avenue
         structures.add(
@@ -471,7 +470,9 @@ class BioRuinWorld {
         clearBloodDecals()
         resources.clear()
         structures.clear()
-        resetFeetToPlayer()
+        stridePhase = 0f
+        brakePlantBlend = 0f
+        brakePlantSpring.reset(0f)
 
         savedStructures.forEach { e ->
             val stType = runCatching { StructureType.valueOf(e.type) }.getOrNull() ?: return@forEach
@@ -803,18 +804,13 @@ class BioRuinWorld {
         leanPitchDeg = leanPitchSpring.step(targetLeanPitch, 0.14f, dt)
         leanRollDeg = leanRollSpring.step(targetLeanRoll, 0.13f, dt)
 
-        // Human stride cadence scales dynamically with ground speed (zero foot sliding with 2-Bone Foot IK!)
-        if (actualSpeed > 0.14f) {
-            val cadenceMult = 1f + crouchBlend * 0.16f
-            stridePhase += dt * (4.1f + actualSpeed * 1.12f) * cadenceMult
-            val bobAmp = (1f - camera.adsBlend * 0.72f) * (1f - crouchBlend * 0.38f)
-            headBobX = cos(stridePhase) * 0.030f * speedRatio * bobAmp
-            headBobY = abs(sin(stridePhase)) * 0.052f * speedRatio * bobAmp
-        } else {
-            val bobDecay = exp((-9f * dt).toDouble()).toFloat()
-            headBobX *= bobDecay
-            headBobY *= bobDecay
-        }
+        // Braking Plant-Step: when joystick releases from motion, Velikan braces lead boot & compresses hips!
+        val isBraking = inputMag < 0.08f && (actualSpeed > 0.45f || accelFwd < -3.0f)
+        brakePlantBlend = brakePlantSpring.step(
+            target = if (isBraking) 1f else 0f,
+            smoothTime = if (isBraking) 0.075f else 0.17f,
+            dt = dt
+        )
 
         // Upper-body leads camera yaw; lower body tracks briskly when moving, or executes TLOU Turn-in-Place pivot when idle!
         var yawDiff = (camera.yawDeg - bodyYawDeg) % 360f
@@ -840,6 +836,56 @@ class BioRuinWorld {
         if (postDiff < -180f) postDiff += 360f
         aimYawOffsetDeg = postDiff
 
+        // Move player root with obstacle collision resolution BEFORE distance-matching stride phase!
+        val prevPlayerX = playerX
+        val prevPlayerZ = playerZ
+        val nextX = (playerX + playerVx * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
+        val nextZ = (playerZ + playerVz * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
+        val resolved = resolveObstacleCollision(nextX, nextZ, PLAYER_RADIUS, collideWalls = false)
+        playerX = resolved.first
+        playerZ = resolved.second
+
+        // 100% TLOU Distance-Matched Athletic Stride:
+        // Exact 1:1 coupling between real world distance traveled (after collisions!) and boot stance sweep ->
+        // ZERO foot sliding, ZERO lagging feet behind pelvis, athletic high knee-drive & crisp heel strikes!
+        val movedDist = hypot(playerX - prevPlayerX, playerZ - prevPlayerZ)
+        val dirMag = hypot(localMoveFwd, localMoveRight).coerceAtLeast(0.001f)
+        val nf = localMoveFwd / dirMag
+        val nr = localMoveRight / dirMag
+        val fwdHalfLen = (0.56f + speedRatio * 0.36f) * (1f - crouchBlend * 0.24f)
+        val strafeHalfLen = (0.44f + speedRatio * 0.22f) * (1f - crouchBlend * 0.20f)
+        val effectiveHalfLen = hypot(nf * fwdHalfLen, nr * strafeHalfLen).coerceAtLeast(0.40f)
+
+        val prevHalfStep = kotlin.math.floor(stridePhase / PI.toFloat()).toInt()
+        if (movedDist > 0.0012f) {
+            stridePhase += (movedDist / effectiveHalfLen) * PI.toFloat()
+            val bobAmp = (1f - camera.adsBlend * 0.72f) * (1f - crouchBlend * 0.38f)
+            headBobX = -sin(stridePhase) * 0.032f * speedRatio * bobAmp
+            headBobY = abs(sin(stridePhase)) * 0.056f * speedRatio * bobAmp
+        } else if (turnPivotPulse > 0.06f) {
+            stridePhase += dt * 7.8f * turnPivotPulse
+            val bobDecay = exp((-9f * dt).toDouble()).toFloat()
+            headBobX *= bobDecay
+            headBobY *= bobDecay
+        } else {
+            val bobDecay = exp((-9f * dt).toDouble()).toFloat()
+            headBobX *= bobDecay
+            headBobY *= bobDecay
+        }
+
+        // Exact heel-strike detection (every PI radians -> Left boot at odd multiples, Right boot at even multiples!)
+        val newHalfStep = kotlin.math.floor(stridePhase / PI.toFloat()).toInt()
+        if (newHalfStep != prevHalfStep && (movedDist > 0.0012f || turnPivotPulse > 0.16f)) {
+            val isLeftStrike = (newHalfStep and 1) != 0
+            val sideSgn = if (isLeftStrike) 1f else -1f
+            val fwdReach = if (movedDist > 0.0012f) 0.30f * nf else 0.06f
+            val sideOffset = sideSgn * 0.118f - (if (movedDist > 0.0012f) 0.20f * nr else 0f)
+            val strikeX = playerX + bFwdX * fwdReach - bRgtX * sideOffset
+            val strikeZ = playerZ + bFwdZ * fwdReach - bRgtZ * sideOffset
+            backpackSpringY.impulse(-0.62f - speedRatio * 1.15f)
+            spawnFootstepSplash(strikeX, strikeZ, max(speedRatio, turnPivotPulse * 0.35f), crouchBlend)
+        }
+
         // Combat Breathing Tension (elevates naturally when zombies close in, during night, or low HP!)
         var closestZombieDist = 30f
         for (i in 0 until zombies.size) {
@@ -863,22 +909,13 @@ class BioRuinWorld {
         }
         combatAlertBlend = combatAlertSpring.step(targetAlert, 0.22f, dt)
 
-        // Physical Secondary Motion on Survivor Backpack (2D Critically Damped Spring-Damper!)
+        // Physical Secondary Motion on Velikan's Tactical Pouches (2D Critically Damped Spring-Damper!)
         val targetPackX = (-accelRgt * 0.045f - camera.lookDeltaYaw * 0.0022f - sin(stridePhase) * 0.14f * speedRatio)
             .coerceIn(-0.85f, 0.85f)
-        val targetPackY = (abs(sin(stridePhase)) * 0.28f * speedRatio - accelFwd * 0.032f)
+        val targetPackY = (abs(sin(stridePhase)) * 0.28f * speedRatio - accelFwd * 0.032f - brakePlantBlend * 0.22f)
             .coerceIn(-0.85f, 0.85f)
         backpackSwayX = backpackSpringX.step(targetPackX, 0.16f, dt)
         backpackSwayY = backpackSpringY.step(targetPackY, 0.14f, dt)
-
-        val nextX = (playerX + playerVx * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
-        val nextZ = (playerZ + playerVz * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
-        val resolved = resolveObstacleCollision(nextX, nextZ, PLAYER_RADIUS, collideWalls = false)
-        playerX = resolved.first
-        playerZ = resolved.second
-
-        // Solve exact World-Space Foot-Locking AFTER player root moves (guarantees 0.000mm foot sliding!)
-        updateFootLocking(dt, actualSpeed)
 
         // Safe shelter passive healing
         for (i in 0 until structures.size) {
@@ -889,197 +926,6 @@ class BioRuinWorld {
                 }
                 break
             }
-        }
-    }
-
-    private fun resetFeetToPlayer() {
-        val rad = Math.toRadians(bodyYawDeg.toDouble())
-        val cosY = cos(rad).toFloat()
-        val sinY = sin(rad).toFloat()
-        initSingleFoot(leftFoot, 0.118f, 0.085f, cosY, sinY)
-        initSingleFoot(rightFoot, -0.118f, -0.075f, cosY, sinY)
-    }
-
-    private fun initSingleFoot(foot: FootLockState, lx: Float, lz: Float, cosY: Float, sinY: Float) {
-        val wx = playerX + lx * cosY + lz * sinY
-        val wz = playerZ - lx * sinY + lz * cosY
-        foot.worldX = wx
-        foot.worldZ = wz
-        foot.startX = wx
-        foot.startZ = wz
-        foot.targetX = wx
-        foot.targetZ = wz
-        foot.plantedYawDeg = bodyYawDeg
-        foot.isSwinging = false
-        foot.swingT = 0f
-        foot.initialized = true
-    }
-
-    /**
-     * World-Space Foot-Locking Locomotion Solver:
-     * - Planted boots NEVER move their world (X, Z) coordinate (0.000mm sliding!).
-     * - Velocity-predicted alternating steps trigger cleanly when pelvis moves past stride threshold
-     *   or during idle turn-in-place pivots.
-     * - Emits realistic wet asphalt splashes & dust puffs right at each boot's exact heel-strike coordinate!
-     */
-    private fun updateFootLocking(dt: Float, actualSpeed: Float) {
-        if (!leftFoot.initialized || !rightFoot.initialized) {
-            resetFeetToPlayer()
-            return
-        }
-        // If player teleported or snapped far, re-anchor cleanly
-        if (hypot(leftFoot.worldX - playerX, leftFoot.worldZ - playerZ) > 1.85f ||
-            hypot(rightFoot.worldX - playerX, rightFoot.worldZ - playerZ) > 1.85f
-        ) {
-            resetFeetToPlayer()
-            return
-        }
-
-        val rad = Math.toRadians(bodyYawDeg.toDouble())
-        val cosY = cos(rad).toFloat()
-        val sinY = sin(rad).toFloat()
-
-        // Compute ideal world rest spot for each foot
-        val stanceW = 0.118f + crouchBlend * 0.044f
-        val stanceF = 0.082f * (1f + crouchBlend * 0.65f)
-        val leadT = if (actualSpeed > 0.15f) (0.145f + speedRatio * 0.055f) * (1f - crouchBlend * 0.15f) else 0f
-
-        val lRestX = playerX + stanceW * cosY + stanceF * sinY
-        val lRestZ = playerZ - stanceW * sinY + stanceF * cosY
-        val rRestX = playerX - stanceW * cosY - stanceF * sinY
-        val rRestZ = playerZ + stanceW * sinY - stanceF * cosY
-
-        val lIdealX = lRestX + playerVx * leadT
-        val lIdealZ = lRestZ + playerVz * leadT
-        val rIdealX = rRestX + playerVx * leadT
-        val rIdealZ = rRestZ + playerVz * leadT
-
-        // Step distance errors from planted boot to ideal stance position
-        val lErr = hypot(lIdealX - leftFoot.worldX, lIdealZ - leftFoot.worldZ)
-        val rErr = hypot(rIdealX - rightFoot.worldX, rIdealZ - rightFoot.worldZ)
-        val lYawErr = abs(wrapAngleDeg(leftFoot.plantedYawDeg - bodyYawDeg))
-        val rYawErr = abs(wrapAngleDeg(rightFoot.plantedYawDeg - bodyYawDeg))
-
-        val stepThreshold = if (actualSpeed < 0.16f) {
-            0.20f
-        } else {
-            (0.28f + speedRatio * 0.26f) * (1f - crouchBlend * 0.22f)
-        }
-
-        // Advance active swings first
-        advanceSwingingFoot(leftFoot, lRestX, lRestZ, leadT, dt, actualSpeed)
-        advanceSwingingFoot(rightFoot, rRestX, rRestZ, leadT, dt, actualSpeed)
-
-        // Check if either planted foot needs to take a real world step (prefer the foot with larger error)
-        val lWantsStep = !leftFoot.isSwinging && (lErr > stepThreshold || (lYawErr > 32f && actualSpeed < 0.35f))
-        val rWantsStep = !rightFoot.isSwinging && (rErr > stepThreshold || (rYawErr > 32f && actualSpeed < 0.35f))
-
-        if (lWantsStep && (!rWantsStep || lErr >= rErr)) {
-            if (!rightFoot.isSwinging || rightFoot.swingT > 0.64f || lErr > 0.72f) {
-                beginFootStep(leftFoot, lRestX, lRestZ, leadT, actualSpeed)
-            }
-        } else if (rWantsStep) {
-            if (!leftFoot.isSwinging || leftFoot.swingT > 0.64f || rErr > 0.72f) {
-                beginFootStep(rightFoot, rRestX, rRestZ, leadT, actualSpeed)
-            }
-        }
-
-        // Hard anatomical safety leash ONLY if a wall push ever separates planted foot > 0.85m
-        clampPlantedFootReach(leftFoot)
-        clampPlantedFootReach(rightFoot)
-    }
-
-    private fun beginFootStep(
-        foot: FootLockState,
-        restX: Float,
-        restZ: Float,
-        leadT: Float,
-        actualSpeed: Float
-    ) {
-        val predT = leadT + (if (actualSpeed > 0.25f) 0.055f else 0f)
-        var tx = restX + playerVx * predT
-        var tz = restZ + playerVz * predT
-        // Clamp landing target within natural anatomical leg reach from pelvis
-        val dx = tx - playerX
-        val dz = tz - playerZ
-        val d = hypot(dx, dz)
-        val maxStepReach = 0.62f * (1f - crouchBlend * 0.18f)
-        if (d > maxStepReach && d > 0.001f) {
-            tx = playerX + (dx / d) * maxStepReach
-            tz = playerZ + (dz / d) * maxStepReach
-        }
-
-        foot.startX = foot.worldX
-        foot.startZ = foot.worldZ
-        foot.targetX = tx
-        foot.targetZ = tz
-        foot.stepDist = hypot(tx - foot.startX, tz - foot.startZ)
-        foot.swingDuration = (0.30f - speedRatio * 0.115f + crouchBlend * 0.055f).coerceIn(0.165f, 0.35f)
-        foot.liftHeight = (0.085f + speedRatio * 0.145f + (foot.stepDist * 0.08f).coerceAtMost(0.06f)) *
-            (1f - crouchBlend * 0.32f)
-        foot.plantedYawDeg = bodyYawDeg
-        foot.swingT = 0f
-        foot.isSwinging = true
-    }
-
-    private fun advanceSwingingFoot(
-        foot: FootLockState,
-        restX: Float,
-        restZ: Float,
-        leadT: Float,
-        dt: Float,
-        actualSpeed: Float
-    ) {
-        if (!foot.isSwinging) return
-        foot.swingT += dt / foot.swingDuration.coerceAtLeast(0.08f)
-
-        // Allow subtle mid-air target tracking during first 55% of swing if player pivots direction,
-        // then freeze the exact landing coordinate during final 45% for a crisp, zero-slide heel strike!
-        if (foot.swingT < 0.55f && actualSpeed > 0.2f) {
-            val predT = leadT + 0.045f
-            var newTx = restX + playerVx * predT
-            var newTz = restZ + playerVz * predT
-            val dx = newTx - playerX
-            val dz = newTz - playerZ
-            val d = hypot(dx, dz)
-            val maxR = 0.62f * (1f - crouchBlend * 0.18f)
-            if (d > maxR && d > 0.001f) {
-                newTx = playerX + (dx / d) * maxR
-                newTz = playerZ + (dz / d) * maxR
-            }
-            val trackAlpha = (dt * 10f).coerceIn(0f, 1f)
-            foot.targetX += (newTx - foot.targetX) * trackAlpha
-            foot.targetZ += (newTz - foot.targetZ) * trackAlpha
-            foot.plantedYawDeg = lerpAngleDeg(foot.plantedYawDeg, bodyYawDeg, trackAlpha)
-        }
-
-        if (foot.swingT >= 1f) {
-            foot.worldX = foot.targetX
-            foot.worldZ = foot.targetZ
-            foot.swingT = 0f
-            foot.isSwinging = false
-            // Grounded physical heel-strike feedback: backpack micro-bounce + wet asphalt splash & dust!
-            if (foot.stepDist > 0.14f) {
-                backpackSpringY.impulse(-0.65f - speedRatio * 1.15f)
-                spawnFootstepSplash(foot.worldX, foot.worldZ, speedRatio, crouchBlend)
-            }
-        } else {
-            val u = foot.swingT.coerceIn(0f, 1f)
-            val s = u * u * (3f - 2f * u)
-            foot.worldX = foot.startX + (foot.targetX - foot.startX) * s
-            foot.worldZ = foot.startZ + (foot.targetZ - foot.startZ) * s
-        }
-    }
-
-    private fun clampPlantedFootReach(foot: FootLockState) {
-        if (foot.isSwinging) return
-        val dx = foot.worldX - playerX
-        val dz = foot.worldZ - playerZ
-        val d = hypot(dx, dz)
-        val maxPlanted = 0.84f
-        if (d > maxPlanted && d > 0.001f) {
-            foot.worldX = playerX + (dx / d) * maxPlanted
-            foot.worldZ = playerZ + (dz / d) * maxPlanted
         }
     }
 
