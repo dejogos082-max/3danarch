@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.bioruin3d.kzxvrm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 12
-    versionName = "1.6.5"
+    versionCode = 13
+    versionName = "1.6.6"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
