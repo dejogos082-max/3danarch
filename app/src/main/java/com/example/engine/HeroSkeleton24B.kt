@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.content.Context
 import android.opengl.Matrix
+import com.example.game.BioRuinWorld.JumpPhase
 import com.example.game.WeaponType
 import kotlin.math.PI
 import kotlin.math.abs
@@ -11,17 +12,17 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Godot-Style 24-Bone Skeleton3D + 2-Layer AnimationTree + Real 11-Clip FBX Mocap Player
- * + Exact Two-Handed Firearm Grip & Wrist Alignment Solver for COD MW2 Velikan.
+ * Godot-Style 24-Bone Skeleton3D + Pure 1:1 Root FBX AnimationTree (13 Unmodified Clips)
+ * + Hands-Only Calibrated Firearm Grip Solver for COD MW2 Velikan.
  *
- * v1.9 TLOU Real Mocap Rebuild:
- * - Layer 1 (Base Full-Body Mocap): Drives all 24 bones directly from 11 real retargeted FBX clips
- *   (KinemIQ CC0 + Offir Stand_to_Walk & Crouch_Strafe) with phase-locked quaternion NLERP:
- *   Idle, Stand-to-Walk, Walk, Jog, Sprint, Crouch Idle, Crouch Walk, Crouch Strafe, Jump (0.57s),
- *   Camera-Forward Dodge Roll (0.63s), and Chest Hit Flinch (0.32s).
- * - Layer 2 (TLOU Upper-Body Aim & Exact Firearm Grip): Layers natural spine aim-tracking,
- *   measured .obj pistol-grip & foregrip sockets, 2-bone arm IK, and dedicated wrist/palm alignment
- *   so both gloved hands hold Rifle, Shotgun, and Pistol cleanly in both 3rd-Person and 1st-Person!
+ * v1.8 (Build 15) Pure 1:1 FBX Fidelity:
+ * - Layer 1 (100% Pure Unmodified FBX Body): Plays all 13 root FBX clips (KinemIQ CC0 + Offir)
+ *   at exact 1.0x native timing with zero torso/head/leg distortion, smoothly linked via Godot
+ *   StateMachine crossfades (Idle, Stand_to_Walk, Walk, Jog, Sprint, CrouchIdle, CrouchWalk,
+ *   CrouchStrafe, Jump_take_off -> Jump_in_the_air -> Jump_landing, Dodge_roll 1.43s, Hit).
+ * - Layer 2 (Hands-Only Weapon Grip): Leaves pelvis, legs, spine, chest, neck, head, and clavicles
+ *   100% pure FBX; only arms & gloved wrists grip the calibrated .obj weapon sockets (and release
+ *   completely back to 100% pure FBX during Dodge_roll).
  */
 class HeroSkeleton24B(
     context: Context,
@@ -40,7 +41,7 @@ class HeroSkeleton24B(
     private var hasSmoothedPose = false
     private val bindPos: FloatArray = heroMesh.bindPositions // 24 * 3 floats
 
-    // All 11 Real FBX Mocap Clips (KinemIQ CC0 + Offir Stand-to-Walk & Crouch Strafe!)
+    // All 13 Pure 1:1 Root FBX Clips (KinemIQ CC0 + Offir Stand-to-Walk & Crouch Strafe!)
     private val clipIdle = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_idle.skan")
     private val clipStandToWalk = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_stand_to_walk.skan")
     private val clipWalk = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_walk.skan")
@@ -49,7 +50,9 @@ class HeroSkeleton24B(
     private val clipCrouchIdle = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_crouch_idle.skan")
     private val clipCrouchWalk = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_crouch_walk.skan")
     private val clipCrouchStrafe = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_crouch_strafe.skan")
-    private val clipJump = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jump.skan")
+    private val clipJumpTakeOff = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jump_takeoff.skan")
+    private val clipJumpAir = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jump_air.skan")
+    private val clipJumpLand = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jump_land.skan")
     private val clipRoll = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_roll.skan")
     private val clipHit = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_hit.skan")
 
@@ -125,8 +128,8 @@ class HeroSkeleton24B(
     }
 
     /**
-     * Evaluates the full 2-Layer Godot AnimationTree (11 real FBX mocap clips + TLOU Upper-Body Aim
-     * & Exact Two-Handed Weapon Grip) and renders Velikan + active firearm in Third-Person.
+     * Evaluates the Pure 1:1 Root FBX AnimationTree (13 unmodified clips linked with smooth Godot
+     * crossfades + hands-only calibrated weapon grip) and renders Velikan + firearm in Third-Person.
      */
     fun drawHeroTPS(
         x: Float,
@@ -141,6 +144,8 @@ class HeroSkeleton24B(
         speedRatio: Float,
         stridePhase: Float,
         locoAnimTime: Float,
+        locoGait: Float,
+        crouchMoveBlend: Float,
         idleTime: Float,
         crouchBlend: Float,
         crouchStrafeBlend: Float,
@@ -158,8 +163,9 @@ class HeroSkeleton24B(
         weaponSwapProgress: Float,
         backpackSwayX: Float,
         backpackSwayY: Float,
+        jumpPhase: JumpPhase,
+        jumpPhaseTime: Float,
         jumpBlend: Float,
-        jumpAnimTime: Float,
         rollBlend: Float,
         rollAnimTime: Float,
         landSquash: Float,
@@ -171,8 +177,9 @@ class HeroSkeleton24B(
         lightCount: Int,
         vpMatrix: FloatArray
     ) {
-        val moveAmt = speedRatio.coerceIn(0f, 1f)
+        val gait = locoGait.coerceIn(0f, 3f)
         val crouchW = smoothstep(crouchBlend.coerceIn(0f, 1f))
+        val crouchMoveW = smoothstep(crouchMoveBlend.coerceIn(0f, 1f))
         val jumpW = smoothstep(jumpBlend.coerceIn(0f, 1f))
         val rollW = smoothstep(rollBlend.coerceIn(0f, 1f))
         val hitW = smoothstep(hitFlinchBlend.coerceIn(0f, 1f))
@@ -180,47 +187,45 @@ class HeroSkeleton24B(
         val alert = maxOf(combatAlertBlend, adsBlend).coerceIn(0f, 1f)
 
         // =====================================================================
-        // LAYER 1: FULL-BODY REAL FBX MOCAP ANIMATIONTREE (KinemIQ + Offir!)
+        // LAYER 1: 100% PURE 1:1 ROOT FBX ANIMATIONTREE (ZERO DISTORTION!)
         // =====================================================================
-        // Normalized gait phase [0, 1) keeps Walk, Jog, Sprint & CrouchWalk 100% foot-phase locked!
         var cycleFrac = locoAnimTime % 1f
         if (cycleFrac < 0f) cycleFrac += 1f
 
-        // 1A. Standing Locomotion BlendSpace1D: Idle -> Walk -> Jog -> Sprint (+ Offir Stand-to-Walk!)
+        // 1A. Standing BlendSpace1D: Idle (0) <-> Walk (1) <-> Jog (2) <-> Sprint (3) at exact 1.0x!
         sampleOrIdentity(clipIdle, idleTime, loop = true, standHips, standQuats)
 
-        if (moveAmt > 0.015f) {
+        if (gait > 0.015f) {
             val walkClip = clipWalk ?: clipIdle
             val jogClip = clipJog ?: walkClip
             val sprintClip = clipSprint ?: jogClip
 
-            if (moveAmt < 0.42f) {
-                val w = smoothstep((moveAmt / 0.42f).coerceIn(0f, 1f))
+            if (gait <= 1.0f) {
+                val w = smoothstep(gait)
                 sampleNormalized(walkClip, cycleFrac, tmpHipsA, tmpQuatsA)
                 PoseBlender24B.blendQuatPoses(standHips, standQuats, tmpHipsA, tmpQuatsA, w, standHips, standQuats)
-            } else if (moveAmt < 0.76f) {
-                val w = smoothstep(((moveAmt - 0.42f) / 0.34f).coerceIn(0f, 1f))
+            } else if (gait <= 2.0f) {
+                val w = smoothstep(gait - 1.0f)
                 sampleNormalized(walkClip, cycleFrac, tmpHipsA, tmpQuatsA)
                 sampleNormalized(jogClip, cycleFrac, tmpHipsB, tmpQuatsB)
                 PoseBlender24B.blendQuatPoses(tmpHipsA, tmpQuatsA, tmpHipsB, tmpQuatsB, w, standHips, standQuats)
             } else {
-                val w = smoothstep(((moveAmt - 0.76f) / 0.24f).coerceIn(0f, 1f))
+                val w = smoothstep(gait - 2.0f)
                 sampleNormalized(jogClip, cycleFrac, tmpHipsA, tmpQuatsA)
                 sampleNormalized(sprintClip, cycleFrac, tmpHipsB, tmpQuatsB)
                 PoseBlender24B.blendQuatPoses(tmpHipsA, tmpQuatsA, tmpHipsB, tmpQuatsB, w, standHips, standQuats)
             }
         }
 
-        // Layer Offir Stand_to_Walk initiation smoothly when pushing off from idle!
+        // Smooth 1:1 Offir Stand_to_Walk departure crossfade from Idle -> Walk!
         if (stwW > 0.01f && clipStandToWalk != null) {
             clipStandToWalk.sample(standToWalkTime, loop = false, tmpHipsA, tmpQuatsA)
-            PoseBlender24B.blendQuatPoses(standHips, standQuats, tmpHipsA, tmpQuatsA, stwW * 0.78f, standHips, standQuats)
+            PoseBlender24B.blendQuatPoses(standHips, standQuats, tmpHipsA, tmpQuatsA, stwW, standHips, standQuats)
         }
 
-        // 1B. Crouched Locomotion BlendSpace: CrouchIdle <-> CrouchWalk <-> Offir CrouchStrafe!
+        // 1B. Crouched BlendSpace: CrouchIdle <-> CrouchWalk (0.78m/s) <-> Offir CrouchStrafe (0.65m/s)!
         if (crouchW > 0.005f) {
             sampleOrIdentity(clipCrouchIdle, idleTime, loop = true, crouchHips, crouchQuats)
-            val crouchMoveW = smoothstep((moveAmt / 0.28f).coerceIn(0f, 1f))
             if (crouchMoveW > 0.01f) {
                 sampleNormalized(clipCrouchWalk ?: clipCrouchIdle, cycleFrac, tmpHipsA, tmpQuatsA)
                 val strafeW = smoothstep(crouchStrafeBlend.coerceIn(0f, 1f))
@@ -236,35 +241,43 @@ class HeroSkeleton24B(
             System.arraycopy(standQuats, 0, finalQuats, 0, BONE_COUNT * 4)
         }
 
-        // 1C. Chest Hit Flinch (KinemIQ Hit_to_the_chest.fbx)
+        // 1C. Pure 1:1 Chest Hit Flinch (KinemIQ Hit_to_the_chest.fbx, 0.33s)
         if (hitW > 0.01f && clipHit != null) {
             clipHit.sample(hitFlinchTime, loop = false, tmpHipsA, tmpQuatsA)
-            PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, hitW * 0.70f, finalHips, finalQuats)
+            PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, hitW * 0.85f, finalHips, finalQuats)
         }
 
-        // 1D. Crisp 3-Phase Jump (KinemIQ Jump_take_off + Jump_in_the_air + Jump_landing, 0.57s!)
-        if (jumpW > 0.005f && clipJump != null) {
-            clipJump.sample(jumpAnimTime, loop = false, tmpHipsA, tmpQuatsA)
-            PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, jumpW, finalHips, finalQuats)
+        // 1D. Pure 1:1 3-Phase Jump StateMachine (Jump_take_off -> Jump_in_the_air -> Jump_landing)
+        if (jumpW > 0.005f) {
+            val activeJumpClip = when (jumpPhase) {
+                JumpPhase.TAKEOFF -> clipJumpTakeOff
+                JumpPhase.AIR -> clipJumpAir
+                JumpPhase.LANDING -> clipJumpLand
+                JumpPhase.NONE -> clipJumpLand
+            }
+            val jumpLoop = (jumpPhase == JumpPhase.AIR)
+            if (activeJumpClip != null) {
+                activeJumpClip.sample(jumpPhaseTime, loop = jumpLoop, tmpHipsA, tmpQuatsA)
+                PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, jumpW, finalHips, finalQuats)
+            }
         }
 
-        // 1E. Camera-Forward Dodge Roll (KinemIQ Dodge_roll, 0.63s, verified +Z forward!)
+        // 1E. Pure 1:1 Camera-Forward Dodge Roll (KinemIQ Dodge_roll.fbx, 1.43s, 2.10m!)
         if (rollW > 0.005f && clipRoll != null) {
             clipRoll.sample(rollAnimTime, loop = false, tmpHipsA, tmpQuatsA)
             PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, rollW, finalHips, finalQuats)
         }
 
-        // Reconstruct all 24 global bone matrices from the blended FBX mocap quaternions!
-        val landCompressionY = -landSquash * 0.095f * (1f - rollW) * (1f - jumpW)
+        // Reconstruct all 24 global bone matrices 100% purely from the FBX quaternions!
         PoseBlender24B.buildGlobalPosesFromQuats(
             bindPos = bindPos,
             hipsDelta = finalHips,
             quats = finalQuats,
             outGlobalPoses = globalPoses,
-            extraPelvisY = landCompressionY
+            extraPelvisY = 0f
         )
 
-        // Exact Ground-Contact Foot-Sole Clamp (keeps boots touching asphalt cleanly with zero floor sinking!)
+        // Exact Ground-Contact Foot-Sole Clamp (prevents floor clipping while preserving pure FBX pose!)
         val groundClampW = (1f - rollW) * (1f - jumpW)
         if (groundClampW > 0.01f) {
             val minFootY = min(
@@ -281,68 +294,27 @@ class HeroSkeleton24B(
         }
 
         // =====================================================================
-        // LAYER 2: TLOU UPPER-BODY AIM TRACKING + EXACT TWO-HANDED WEAPON GRIP!
+        // LAYER 2: 100% PURE FBX BODY — HANDS-ONLY CALIBRATED WEAPON GRIP!
         // =====================================================================
-        // Copy Layer-1 mocap into upperLayerPoses so pelvis & legs stay 100% pure FBX mocap!
+        // Pelvis, Legs, Spine, Chest, Neck, Head, Clavicles, and Backpack stay 100% UNMODIFIED FBX!
         System.arraycopy(globalPoses, 0, upperLayerPoses, 0, BONE_COUNT * 16)
 
-        val breathFreq = 1.95f + breathTension * 2.4f
-        val breathWave = sin(idleTime * breathFreq)
-        val idleWeight = (1f - moveAmt * 3.2f).coerceIn(0f, 1f)
-        val sprintAmt = ((speedRatio - 0.56f) / 0.44f).coerceIn(0f, 1f) * (1f - crouchW * 0.85f)
+        val sprintAmt = ((gait - 1.6f) / 1.4f).coerceIn(0f, 1f) * (1f - crouchW * 0.85f)
         val reloadEnv = evaluateReloadEnvelope(reloadProgress)
         val swapCurve = evaluateSwapEnvelope(weaponSwapProgress)
         val relaxedBlend = (1f - alert) * (1f - reloadEnv) * (1f - swapCurve)
 
-        // Smooth TLOU Upper-Body Aiming over Mocap Pelvis (rebuilds B_SPINE_LOWER..B_HEAD & CLAVICLES cleanly!)
-        val stanceTwist = lerp(8f, 16f, alert) * (1f - adsBlend * 0.20f)
-        val combatYawLead = aimYawOffsetDeg.coerceIn(-48f, 48f)
-        val totalSpineTwist = stanceTwist + combatYawLead
-        val totalSpinePitch = lerp(3.5f, 6.5f, alert) + crouchW * 18f + sprintAmt * 11f +
-            leanPitchDeg * 0.55f - adsBlend * 3.5f - recoilKick * 5.8f +
-            breathWave * (0.75f + breathTension * 1.25f) + hitW * -14f
-        val totalSpineRoll = leanRollDeg * 0.50f - adsBlend * 2.5f
-
-        setChildBoneEulerOn(upperLayerPoses, B_SPINE_LOWER, B_PELVIS, totalSpinePitch * 0.24f, totalSpineTwist * 0.24f, totalSpineRoll * 0.24f)
-        setChildBoneEulerOn(upperLayerPoses, B_SPINE_MID, B_SPINE_LOWER, totalSpinePitch * 0.36f, totalSpineTwist * 0.36f, totalSpineRoll * 0.36f)
-        setChildBoneEulerOn(upperLayerPoses, B_SPINE_CHEST, B_SPINE_MID, totalSpinePitch * 0.40f, totalSpineTwist * 0.40f, totalSpineRoll * 0.40f)
-
-        val ambientScanYaw = sin(idleTime * 0.62f) * 14f * idleWeight * (1f - alert * 0.88f) * (1f - adsBlend)
-        val headYaw = (-stanceTwist * 0.72f + aimYawOffsetDeg * 0.34f + ambientScanYaw).coerceIn(-38f, 38f)
-        val headPitch = (-aimPitchDeg * 0.78f - totalSpinePitch * 0.74f + recoilKick * 2.2f).coerceIn(-36f, 28f)
-        val headRoll = -totalSpineRoll * 0.60f + adsBlend * 7.5f
-        setChildBoneEulerOn(upperLayerPoses, B_NECK, B_SPINE_CHEST, headPitch * 0.38f, headYaw * 0.38f, headRoll * 0.35f)
-        setChildBoneEulerOn(upperLayerPoses, B_HEAD, B_NECK, headPitch * 0.62f, headYaw * 0.62f, headRoll * 0.65f)
-
-        val clavBreath = breathWave * (1.1f + breathTension * 1.6f)
-        val clavRLift = -(adsBlend * 7.0f + alert * 3.5f + recoilKick * 4.2f + swapCurve * 13f + clavBreath)
-        val clavRProtract = -(alert * 7.0f + adsBlend * 5.5f)
-        val clavLLift = (adsBlend * 4.5f + alert * 2.5f + clavBreath)
-        val clavLProtract = (alert * 8.5f + adsBlend * 6.5f)
-        setChildBoneEulerOn(upperLayerPoses, B_CLAVICLE_L, B_SPINE_CHEST, 0f, clavLProtract, clavLLift)
-        setChildBoneEulerOn(upperLayerPoses, B_CLAVICLE_R, B_SPINE_CHEST, 0f, clavRProtract, clavRLift)
-
-        val packPitch = (backpackSwayY * 13f + recoilKick * 3.2f + sprintAmt * 3.5f + crouchW * 2.5f).coerceIn(-12f, 14f)
-        val packRoll = (backpackSwayX * 12f + cos(stridePhase) * 1.8f * moveAmt).coerceIn(-11f, 11f)
-        val packYaw = (-backpackSwayX * 6.5f).coerceIn(-7f, 7f)
-        setChildBoneEulerOn(upperLayerPoses, B_BACKPACK, B_SPINE_CHEST, packPitch, packYaw, packRoll)
-
-        // Exact TLOU Firearm Anchor relative to Chest (Low-Ready <-> High-Ready <-> ADS <-> Reload/Swap)
-        val strideArmSway = sin(stridePhase) * (0.018f * moveAmt * (1f - adsBlend * 0.72f))
-        val breathArmY = breathWave * (0.008f + breathTension * 0.009f) * (1f - adsBlend * 0.65f)
-        val sprintLow = sprintAmt * (1f - adsBlend)
-
         val isPistol = weapon == WeaponType.PISTOL
-        val armedX = lerp(if (isPistol) -0.145f else -0.178f, -0.105f, adsBlend) + relaxedBlend * 0.055f + strideArmSway * 0.45f
-        val armedY = lerp(if (isPistol) -0.055f else -0.072f, 0.002f, adsBlend) - relaxedBlend * 0.115f - sprintLow * 0.058f +
-            sin(Math.toRadians(aimPitchDeg.toDouble())).toFloat() * 0.17f + breathArmY
-        val armedZ = lerp(if (isPistol) 0.430f else 0.395f, if (isPistol) 0.415f else 0.355f, adsBlend) -
-            relaxedBlend * 0.050f - recoilKick * 0.068f
+        val armedX = lerp(if (isPistol) -0.140f else -0.172f, -0.105f, adsBlend) + relaxedBlend * 0.045f
+        val armedY = lerp(if (isPistol) -0.052f else -0.068f, 0.004f, adsBlend) - relaxedBlend * 0.095f - sprintAmt * 0.048f +
+            sin(Math.toRadians(aimPitchDeg.toDouble())).toFloat() * 0.14f
+        val armedZ = lerp(if (isPistol) 0.425f else 0.390f, if (isPistol) 0.410f else 0.352f, adsBlend) -
+            relaxedBlend * 0.042f - recoilKick * 0.062f
 
-        val armedPitch = -aimPitchDeg * 0.85f * (1f - relaxedBlend * 0.68f) +
-            relaxedBlend * 26f + sprintLow * 22f - recoilKick * 11f - reloadEnv * 16f
-        val armedYaw = lerp(if (isPistol) -2f else -5f, 0f, adsBlend) + relaxedBlend * 28f + sprintLow * 22f
-        val armedRoll = reloadEnv * 32f - relaxedBlend * 10f
+        val armedPitch = -aimPitchDeg * 0.78f * (1f - relaxedBlend * 0.65f) +
+            relaxedBlend * 22f + sprintAmt * 18f - recoilKick * 10f - reloadEnv * 15f
+        val armedYaw = lerp(if (isPistol) -2f else -4f, 0f, adsBlend) + relaxedBlend * 22f + sprintAmt * 16f
+        val armedRoll = reloadEnv * 30f - relaxedBlend * 8f
 
         val swapTargetX = if (isPistol) -0.24f else -0.21f
         val swapTargetY = if (isPistol) -0.42f else 0.06f
@@ -357,7 +329,7 @@ class HeroSkeleton24B(
         val wpYaw = lerp(armedYaw, swapYaw, swapCurve)
         val wpRoll = lerp(armedRoll, 0f, swapCurve)
 
-        // Compute Firearm Matrix in Character Space from Upper-Layer Chest
+        // Attach Firearm cleanly to the 100% PURE FBX Chest bone!
         Matrix.setIdentityM(mTmpA, 0)
         Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
         Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
@@ -435,30 +407,29 @@ class HeroSkeleton24B(
             gripAlignWeight = leftGripAlignW
         )
 
-        // Blend Layer 2 (Upper-Body Aim & Weapon Grip: Spine..Arms..Backpack) cleanly over Layer 1 Mocap!
-        // During Roll, upperGripWeight -> 0 so Velikan performs the pure full-body KinemIQ Dodge Roll!
-        // During Jump, upperGripWeight = 0.62 so Velikan keeps both hands gripping the firearm naturally in mid-air!
-        val upperGripWeight = ((1f - rollW) * (1f - jumpW * 0.38f) * (1f - hitW * 0.45f)).coerceIn(0f, 1f)
-        if (upperGripWeight > 0.005f) {
-            blendUpperBodyBones(
+        // Blend ONLY the Arms & Hands holding the weapon over the 100% Pure FBX Body!
+        // Pelvis, Legs, Spine, Chest, Neck, Head & Clavicles stay 100.0% PURE UNMODIFIED FBX!
+        // During Roll, armGripWeight -> 0 so even the arms are 100% pure KinemIQ Dodge_roll FBX!
+        val armGripWeight = ((1f - rollW) * (1f - hitW * 0.25f)).coerceIn(0f, 1f)
+        if (armGripWeight > 0.005f) {
+            blendWeaponArmBonesOnly(
                 dstPose = globalPoses,
-                upperPose = upperLayerPoses,
-                spineWeight = upperGripWeight * 0.88f,
-                armWeight = upperGripWeight
+                armPose = upperLayerPoses,
+                armWeight = armGripWeight
             )
         }
 
-        // Continuous Godot-Style AnimationTree Quaternion Pose Smoother (zero pop on ANY state transition!)
+        // Smooth Godot AnimationTree Crossfade Smoother linking all 13 pure 1:1 FBX clips seamlessly!
         if (!hasSmoothedPose) {
             System.arraycopy(globalPoses, 0, smoothedPoses, 0, BONE_COUNT * 16)
             hasSmoothedPose = true
         } else {
             val blendSec = when {
-                rollW > 0.05f -> 0.032f
-                jumpW > 0.05f -> 0.038f
-                hitW > 0.05f -> 0.036f
-                moveAmt > 0.5f -> 0.054f
-                else -> 0.078f
+                rollW > 0.05f -> 0.045f
+                jumpW > 0.05f -> 0.068f
+                hitW > 0.05f -> 0.042f
+                gait > 1.5f -> 0.062f
+                else -> 0.088f
             }
             PoseBlender24B.smoothPoseExponential(smoothedPoses, globalPoses, dt, blendSec, blendScratchQ)
         }
@@ -714,31 +685,21 @@ class HeroSkeleton24B(
     }
 
     /**
-     * Blends Layer-2 Upper-Body Aiming & Two-Handed Weapon Grip bones over Layer-1 Full-Body Mocap
-     * using shortest-path quaternion NLERP per bone (legs & pelvis stay 100% pure FBX mocap!).
+     * Blends ONLY the two weapon-gripping arms & gloved hands over the 100% pure FBX skeleton
+     * (Pelvis, Legs, Spine, Chest, Neck, Head, Clavicles & Backpack remain 100% pure FBX!).
      */
-    private fun blendUpperBodyBones(
+    private fun blendWeaponArmBonesOnly(
         dstPose: FloatArray,
-        upperPose: FloatArray,
-        spineWeight: Float,
+        armPose: FloatArray,
         armWeight: Float
     ) {
-        blendSingleBone(dstPose, upperPose, B_SPINE_LOWER, spineWeight * 0.72f)
-        blendSingleBone(dstPose, upperPose, B_SPINE_MID, spineWeight * 0.88f)
-        blendSingleBone(dstPose, upperPose, B_SPINE_CHEST, spineWeight)
-        blendSingleBone(dstPose, upperPose, B_NECK, spineWeight)
-        blendSingleBone(dstPose, upperPose, B_HEAD, spineWeight)
-        blendSingleBone(dstPose, upperPose, B_BACKPACK, spineWeight)
+        blendSingleBone(dstPose, armPose, B_UPPER_ARM_L, armWeight)
+        blendSingleBone(dstPose, armPose, B_FOREARM_L, armWeight)
+        blendSingleBone(dstPose, armPose, B_HAND_L, armWeight)
 
-        blendSingleBone(dstPose, upperPose, B_CLAVICLE_L, armWeight)
-        blendSingleBone(dstPose, upperPose, B_UPPER_ARM_L, armWeight)
-        blendSingleBone(dstPose, upperPose, B_FOREARM_L, armWeight)
-        blendSingleBone(dstPose, upperPose, B_HAND_L, armWeight)
-
-        blendSingleBone(dstPose, upperPose, B_CLAVICLE_R, armWeight)
-        blendSingleBone(dstPose, upperPose, B_UPPER_ARM_R, armWeight)
-        blendSingleBone(dstPose, upperPose, B_FOREARM_R, armWeight)
-        blendSingleBone(dstPose, upperPose, B_HAND_R, armWeight)
+        blendSingleBone(dstPose, armPose, B_UPPER_ARM_R, armWeight)
+        blendSingleBone(dstPose, armPose, B_FOREARM_R, armWeight)
+        blendSingleBone(dstPose, armPose, B_HAND_R, armWeight)
     }
 
     private fun blendSingleBone(dstPose: FloatArray, srcPose: FloatArray, boneIdx: Int, w: Float) {

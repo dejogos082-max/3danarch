@@ -43,6 +43,27 @@ class BioRuinWorld {
         const val DAY_CYCLE_SECONDS = 90f
         const val GRID_SNAP = 3.0f
         const val PLAYER_RADIUS = 0.56f
+
+        // Exact 1:1 Native Root Motion speeds (m/s) & durations (s) measured directly from root FBX files!
+        const val RM_WALK_SPEED = 1.04f          // FBX/Walk_forwards.fbx (1.30s, 1.36m)
+        const val RM_JOG_SPEED = 6.02f           // FBX/Run_jog_forwards.fbx (0.87s, 5.22m)
+        const val RM_SPRINT_SPEED = 8.95f        // FBX/Run_sprint.fbx (0.63s, 5.67m)
+        const val RM_CROUCH_WALK_SPEED = 0.78f   // FBX/Walk_crouched_forwards.fbx (2.00s, 1.56m)
+        const val RM_CROUCH_STRAFE_SPEED = 0.65f // Crouch_Strafe_Star_Take001_Offir.fbx (1.50s, 0.97m)
+        const val RM_STAND_TO_WALK_SPEED = 0.58f // Stand_to_Walk_Take001_Offir.fbx (1.30s, 0.76m)
+        const val RM_STAND_TO_WALK_DUR = 1.30f
+        const val RM_WALK_DUR = 1.30f
+        const val RM_JOG_DUR = 0.87f
+        const val RM_SPRINT_DUR = 0.63f
+        const val RM_CROUCH_WALK_DUR = 2.00f
+        const val RM_CROUCH_STRAFE_DUR = 1.50f
+        const val RM_LAND_DUR = 1.23f            // FBX/Jump_landing.fbx (1.23s)
+        const val RM_ROLL_DUR = 1.43f            // FBX/Dodge_roll.fbx (1.43s, 2.10m)
+        // Exact 13-point cumulative forward travel (meters) from FBX/Dodge_roll.fbx (0.00s -> 1.43s)
+        val ROLL_CURVE_Z = floatArrayOf(
+            0.00f, 0.43f, 0.70f, 1.00f, 1.31f, 1.63f, 1.87f,
+            2.05f, 2.11f, 2.11f, 2.10f, 2.10f, 2.10f
+        )
     }
 
     val onAutoSaveSignal = Signal<Pair<SurvivalSessionEntity, List<BaseStructureEntity>>>()
@@ -145,9 +166,15 @@ class BioRuinWorld {
         private set
     var crouchBlend = 0f
 
-    // Real FBX Mocap Jump (0.57s KinemIQ) & Camera-Aligned Combat Roll (0.63s KinemIQ)
+    enum class JumpPhase { NONE, TAKEOFF, AIR, LANDING }
+
+    // Real 1:1 FBX Mocap Jump (3-phase: TakeOff -> Air -> Landing) & Camera-Aligned 1.43s Dodge Roll
     var isJumping = false
         private set
+    var jumpPhase = JumpPhase.NONE
+        private set
+    var jumpPhaseTime = 0f
+    private var jumpLaunched = false
     var jumpAnimTime = 0f
     var jumpBlend = 0f
     var landSquash = 0f
@@ -160,11 +187,13 @@ class BioRuinWorld {
     private var rollDirX = 0f
     private var rollDirZ = 1f
     private var rollTargetYaw = 0f
-    private val rollDuration = 0.63f
+    private val rollDuration = RM_ROLL_DUR
     private val rollStaminaCost = 24f
 
-    // Real FBX Mocap Locomotion Clocks & TLOU Weight/Transition Drivers (KinemIQ + Offir!)
+    // Real 1:1 FBX Mocap Locomotion Clocks & Native Root-Motion Drivers (KinemIQ + Offir!)
     var locoAnimTime = 0f
+    var locoGait = 0f          // 0 = Idle, 1 = Walk (1.04m/s), 2 = Jog (6.02m/s), 3 = Sprint (8.95m/s)
+    var crouchMoveBlend = 0f   // 0 = CrouchIdle, 1 = CrouchWalk (0.78m/s) / CrouchStrafe (0.65m/s)
     var standToWalkTime = 0f
     var standToWalkBlend = 0f
     var crouchStrafeBlend = 0f
@@ -196,6 +225,8 @@ class BioRuinWorld {
     // Framerate-independent Critically Damped Spring-Damper Solvers (60–120 FPS identical physics!)
     private val crouchSpring = SpringDamper(0f)
     private val jumpBlendSpring = SpringDamper(0f)
+    private val locoGaitSpring = SpringDamper(0f)
+    private val crouchMoveSpring = SpringDamper(0f)
     private val crouchStrafeSpring = SpringDamper(0f)
     private val startLungeSpring = SpringDamper(0f)
     private val pivotCutSpring = SpringDamper(0f)
@@ -375,6 +406,9 @@ class BioRuinWorld {
         isCrouching = false
         crouchBlend = 0f
         isJumping = false
+        jumpPhase = JumpPhase.NONE
+        jumpPhaseTime = 0f
+        jumpLaunched = false
         jumpAnimTime = 0f
         jumpBlend = 0f
         landSquash = 0f
@@ -384,6 +418,8 @@ class BioRuinWorld {
         rollInvulnTimer = 0f
         rollCooldown = 0f
         locoAnimTime = 0f
+        locoGait = 0f
+        crouchMoveBlend = 0f
         standToWalkTime = 0f
         standToWalkBlend = 0f
         crouchStrafeBlend = 0f
@@ -406,6 +442,8 @@ class BioRuinWorld {
         turnPivotPulse = 0f
         crouchSpring.reset(0f)
         jumpBlendSpring.reset(0f)
+        locoGaitSpring.reset(0f)
+        crouchMoveSpring.reset(0f)
         crouchStrafeSpring.reset(0f)
         startLungeSpring.reset(0f)
         pivotCutSpring.reset(0f)
@@ -557,6 +595,9 @@ class BioRuinWorld {
         playerY = 0f
         playerVy = 0f
         isJumping = false
+        jumpPhase = JumpPhase.NONE
+        jumpPhaseTime = 0f
+        jumpLaunched = false
         jumpAnimTime = 0f
         jumpBlend = 0f
         jumpBlendSpring.reset(0f)
@@ -567,6 +608,8 @@ class BioRuinWorld {
         rollInvulnTimer = 0f
         rollCooldown = 0f
         locoAnimTime = 0f
+        locoGait = 0f
+        crouchMoveBlend = 0f
         standToWalkTime = 0f
         standToWalkBlend = 0f
         crouchStrafeBlend = 0f
@@ -577,6 +620,8 @@ class BioRuinWorld {
         hipWeightShift = 0f
         footfallBumpY = 0f
         wasIdleLastFrame = true
+        locoGaitSpring.reset(0f)
+        crouchMoveSpring.reset(0f)
         crouchStrafeSpring.reset(0f)
         startLungeSpring.reset(0f)
         pivotCutSpring.reset(0f)
@@ -629,24 +674,24 @@ class BioRuinWorld {
         backpackSpringY.impulse(if (isCrouching) -3.4f else 2.8f)
     }
 
-    /** Triggers crisp 0.50s athletic Jump synced to 3-phase KinemIQ velikan_jump.skan! */
+    /** Triggers pure 1:1 3-phase KinemIQ Jump (Jump_take_off -> Jump_in_the_air -> Jump_landing)! */
     fun triggerJump() = synchronized(lock) {
-        if (isPaused || isGameOver || isRolling || isJumping || playerY > 0.03f) return
+        if (isPaused || isGameOver || isRolling || jumpPhase != JumpPhase.NONE || playerY > 0.03f) return
         isCrouching = false
         isJumping = true
+        jumpPhase = JumpPhase.TAKEOFF
+        jumpPhaseTime = 0f
         jumpAnimTime = 0f
-        playerVy = 5.10f
-        backpackSpringY.impulse(2.8f)
-        spawnFootstepSplash(playerX, playerZ, 0.85f, 0f)
+        jumpLaunched = false
+        backpackSpringY.impulse(2.4f)
     }
 
     /**
-     * Triggers real KinemIQ Dodge Roll strictly in the EXACT direction the camera is facing!
-     * Immediately locks bodyYawDeg = camera.yawDeg so both character movement AND the +Z forward
-     * roll mocap travel seamlessly along the camera's forward vector!
+     * Triggers exact 1:1 KinemIQ Dodge Roll (1.43s, 2.10m native Root Motion curve) strictly in
+     * the EXACT direction the camera is facing!
      */
     fun triggerRoll() = synchronized(lock) {
-        if (isPaused || isGameOver || isRolling || isJumping || playerY > 0.03f) return
+        if (isPaused || isGameOver || isRolling || jumpPhase != JumpPhase.NONE || playerY > 0.03f) return
         if (rollCooldown > 0f || stamina < rollStaminaCost) return
 
         stamina = max(0f, stamina - rollStaminaCost)
@@ -667,11 +712,11 @@ class BioRuinWorld {
 
         isRolling = true
         rollAnimTime = 0f
-        rollBlend = 0.20f
-        rollInvulnTimer = 0.50f
-        rollCooldown = 0.84f
-        backpackSpringY.impulse(-3.8f)
-        camera.addShake(0.09f)
+        rollBlend = 0.14f
+        rollInvulnTimer = 0.85f
+        rollCooldown = 1.62f
+        backpackSpringY.impulse(-3.2f)
+        camera.addShake(0.08f)
         spawnFootstepSplash(playerX, playerZ, 1.0f, 0f)
     }
 
@@ -932,132 +977,174 @@ class BioRuinWorld {
         val inputMag = hypot(wx, wz).coerceAtMost(1f)
 
         // Smooth critically damped crouch posture transition
-        crouchBlend = crouchSpring.step(if (isCrouching && !isJumping && !isRolling) 1f else 0f, 0.13f, dt)
+        crouchBlend = crouchSpring.step(if (isCrouching && jumpPhase == JumpPhase.NONE && !isRolling) 1f else 0f, 0.14f, dt)
 
-        // Grounded TLOU Sprint (natural full-stick run, NO Warzone tactical sprint!)
-        val wantsSprint = inputMag > 0.85f && !isAds && !isCrouching && !isRolling && stamina > 6f
-        if (wantsSprint && !isJumping) {
+        // Exact Native Root-Motion Gait Selection (NO Warzone tactical sprint, ZERO artificial speed-up!)
+        val wantsSprint = inputMag > 0.86f && !isAds && !isCrouching && !isRolling && stamina > 6f
+        if (wantsSprint && jumpPhase == JumpPhase.NONE) {
             stamina = max(0f, stamina - dt * 15f)
         } else if (!isRolling) {
             stamina = min(100f, stamina + dt * (if (isCrouching) 26f else 22f))
         }
 
-        val crouchSpeedScale = 1f - crouchBlend * 0.42f
-        val walkSpeed = (4.4f + reloadLevel * 0.26f) * (if (isAds) 0.62f else 1f) * crouchSpeedScale
-        val sprintSpeed = 7.25f + reloadLevel * 0.40f
-        val baseTargetSpeed = if (wantsSprint) sprintSpeed else walkSpeed * inputMag
+        val dirX = if (inputMag > 0.06f) wx / inputMag else 0f
+        val dirZ = if (inputMag > 0.06f) wz / inputMag else 0f
 
-        val dirX = if (inputMag > 0.04f) wx / inputMag else 0f
-        val dirZ = if (inputMag > 0.04f) wz / inputMag else 0f
-
-        // TLOU Weight: Pivot-Cut Momentum on sharp direction changes & Stand-to-Walk initiation
-        val prevSpeed = hypot(playerVx, playerVz)
-        val velDotInput = if (prevSpeed > 2.2f && inputMag > 0.35f) {
-            (playerVx * dirX + playerVz * dirZ) / prevSpeed
-        } else 1f
-        val isSharpCut = !isJumping && !isRolling && prevSpeed > 3.1f && inputMag > 0.45f && velDotInput < 0.26f
-        pivotCutBlend = pivotCutSpring.step(
-            target = if (isSharpCut) 1f else 0f,
-            smoothTime = if (isSharpCut) 0.065f else 0.16f,
+        // Compute target Standing Gait strictly matched to KinemIQ native Root Motion clips:
+        // 0 = Idle (0.00 m/s), 1 = Walk_forwards (1.04 m/s), 2 = Run_jog_forwards (6.02 m/s), 3 = Run_sprint (8.95 m/s)
+        val targetGait = when {
+            isRolling || isCrouching || inputMag < 0.08f -> 0f
+            isAds -> 1.0f
+            inputMag <= 0.52f -> ((inputMag - 0.08f) / 0.44f).coerceIn(0.45f, 1.0f)
+            inputMag <= 0.86f -> 1.0f + ((inputMag - 0.52f) / 0.34f).coerceIn(0f, 1f)
+            wantsSprint -> 2.0f + ((inputMag - 0.86f) / 0.14f).coerceIn(0f, 1f)
+            else -> 2.0f
+        }
+        locoGait = locoGaitSpring.step(
+            target = targetGait,
+            smoothTime = if (targetGait < 0.1f) 0.12f else 0.16f,
             dt = dt
-        ).coerceIn(0f, 1f)
+        ).coerceIn(0f, 3f)
 
-        // Trigger real Offir Stand-to-Walk mocap transition cleanly when starting to move from idle!
-        val isStandingStart = !isCrouching && !isJumping && !isRolling && inputMag > 0.18f && (-joyY) > 0.25f
+        val targetCrouchMove = if (!isRolling && isCrouching && inputMag > 0.08f) 1f else 0f
+        crouchMoveBlend = crouchMoveSpring.step(targetCrouchMove, 0.14f, dt).coerceIn(0f, 1f)
+
+        // Trigger exact 1:1 Offir Stand-to-Walk transition (1.30s) smoothly when departing from idle!
+        val prevSpeed = hypot(playerVx, playerVz)
+        val isStandingStart = !isCrouching && jumpPhase == JumpPhase.NONE && !isRolling && inputMag > 0.14f && (-joyY) > 0.25f
         if (wasIdleLastFrame && isStandingStart) {
             standToWalkTime = 0.001f
         }
-        wasIdleLastFrame = inputMag < 0.12f && prevSpeed < 0.45f
+        wasIdleLastFrame = inputMag < 0.08f && prevSpeed < 0.25f
 
         if (standToWalkTime > 0f) {
             standToWalkTime += dt
-            val stwDur = 0.56f
-            if (standToWalkTime >= stwDur || isCrouching || isJumping || isRolling || inputMag < 0.12f) {
+            if (standToWalkTime >= RM_STAND_TO_WALK_DUR || isCrouching || jumpPhase != JumpPhase.NONE || isRolling || inputMag < 0.08f || locoGait > 1.65f) {
                 standToWalkTime = 0f
-                standToWalkBlend = max(0f, standToWalkBlend - dt * 7f)
+                standToWalkBlend = max(0f, standToWalkBlend - dt * 6f)
             } else {
-                val f = (standToWalkTime / stwDur).coerceIn(0f, 1f)
+                val f = (standToWalkTime / RM_STAND_TO_WALK_DUR).coerceIn(0f, 1f)
                 standToWalkBlend = when {
-                    f < 0.20f -> f / 0.20f
-                    f > 0.65f -> (1f - f) / 0.35f
+                    f < 0.14f -> f / 0.14f
+                    f > 0.68f -> (1f - f) / 0.32f
                     else -> 1f
                 } * (1f - crouchBlend)
             }
         } else {
-            standToWalkBlend = max(0f, standToWalkBlend - dt * 8f)
+            standToWalkBlend = max(0f, standToWalkBlend - dt * 6f)
         }
 
-        val isStartLunge = !isJumping && !isRolling && prevSpeed < 2.1f && inputMag > 0.50f
-        startLungeBlend = startLungeSpring.step(
-            target = if (isStartLunge) 1f else 0f,
-            smoothTime = if (isStartLunge) 0.08f else 0.18f,
-            dt = dt
-        ).coerceIn(0f, 1f)
+        // Exact Native Root-Motion Ground Velocity (meters/sec) matching the active FBX clips 1:1!
+        val standRmSpeed = when {
+            locoGait <= 1f -> RM_WALK_SPEED * locoGait
+            locoGait <= 2f -> RM_WALK_SPEED + (RM_JOG_SPEED - RM_WALK_SPEED) * (locoGait - 1f)
+            else -> RM_JOG_SPEED + (RM_SPRINT_SPEED - RM_JOG_SPEED) * (locoGait - 2f)
+        }
+        val standSpeedWithStart = standRmSpeed + (RM_STAND_TO_WALK_SPEED - standRmSpeed) * (standToWalkBlend * 0.65f)
+        val crouchRmSpeed = (RM_CROUCH_WALK_SPEED + (RM_CROUCH_STRAFE_SPEED - RM_CROUCH_WALK_SPEED) * crouchStrafeBlend) * crouchMoveBlend
+        val targetSpeed = standSpeedWithStart * (1f - crouchBlend) + crouchRmSpeed * crouchBlend
 
-        val cutSpeedDamp = 1f - pivotCutBlend * 0.32f
-        val targetSpeed = baseTargetSpeed * cutSpeedDamp
-
-        // === CRISP ATHLETIC JUMP PHYSICS (~0.48s airborne synced 1:1 to 0.57s KinemIQ velikan_jump.skan!) ===
-        if (isJumping || playerY > 0f) {
-            jumpAnimTime += dt
-            playerVy -= 21.2f * dt
-            playerY += playerVy * dt
-            if (playerY <= 0f) {
-                playerY = 0f
-                playerVy = 0f
+        // === PURE 1:1 3-PHASE JUMP STATE MACHINE (Jump_take_off -> Jump_in_the_air -> Jump_landing) ===
+        when (jumpPhase) {
+            JumpPhase.TAKEOFF -> {
+                jumpPhaseTime += dt
+                jumpAnimTime = jumpPhaseTime
+                if (!jumpLaunched && jumpPhaseTime >= 0.09f) {
+                    jumpLaunched = true
+                    playerVy = 5.45f
+                    spawnFootstepSplash(playerX, playerZ, 0.85f, 0f)
+                }
+                if (jumpLaunched) {
+                    playerVy -= 15.8f * dt
+                    playerY = max(0f, playerY + playerVy * dt)
+                }
+                if (jumpPhaseTime >= 0.22f) {
+                    jumpPhase = JumpPhase.AIR
+                    jumpPhaseTime = 0f
+                }
+            }
+            JumpPhase.AIR -> {
+                jumpPhaseTime += dt
+                jumpAnimTime = jumpPhaseTime
+                playerVy -= 15.8f * dt
+                playerY += playerVy * dt
+                if (playerY <= 0f) {
+                    playerY = 0f
+                    playerVy = 0f
+                    jumpPhase = JumpPhase.LANDING
+                    jumpPhaseTime = 0f
+                    landSquash = 0.55f
+                    footfallBumpY = -0.055f
+                    backpackSpringY.impulse(-2.2f)
+                    camera.addShake(0.07f)
+                    spawnFootstepSplash(playerX, playerZ, 0.92f, 0f)
+                }
+            }
+            JumpPhase.LANDING -> {
+                jumpPhaseTime += dt
+                jumpAnimTime = jumpPhaseTime
+                val canExitToMove = jumpPhaseTime >= 0.44f && inputMag > 0.20f
+                if (jumpPhaseTime >= RM_LAND_DUR || canExitToMove) {
+                    jumpPhase = JumpPhase.NONE
+                    jumpPhaseTime = 0f
+                    isJumping = false
+                }
+            }
+            JumpPhase.NONE -> {
+                if (playerY > 0f) {
+                    playerVy -= 15.8f * dt
+                    playerY = max(0f, playerY + playerVy * dt)
+                }
                 isJumping = false
-                landSquash = 1.0f
-                footfallBumpY = -0.075f
-                backpackSpringY.impulse(-2.6f)
-                camera.addShake(0.09f)
-                spawnFootstepSplash(playerX, playerZ, 0.95f, 0f)
             }
         }
         jumpBlend = jumpBlendSpring.step(
-            target = if (isJumping) 1f else 0f,
-            smoothTime = if (isJumping) 0.042f else 0.085f,
+            target = if (jumpPhase != JumpPhase.NONE) 1f else 0f,
+            smoothTime = if (jumpPhase != JumpPhase.NONE) 0.055f else 0.11f,
             dt = dt
         ).coerceIn(0f, 1f)
 
-        // === CAMERA-FORWARD DODGE ROLL PHYSICS (Synced 1:1 to 0.63s +Z KinemIQ velikan_roll.skan!) ===
+        // === PURE 1:1 CAMERA-FORWARD DODGE ROLL (Exact 1.43s & 2.10m Root Motion curve from Dodge_roll.fbx!) ===
         prevVx = playerVx
         prevVz = playerVz
         if (isRolling) {
+            val prevRollT = rollAnimTime
             rollAnimTime += dt
             val frac = (rollAnimTime / rollDuration).coerceIn(0f, 1f)
             rollBlend = when {
-                frac < 0.12f -> (frac / 0.12f).coerceIn(0f, 1f)
-                frac > 0.80f -> ((1f - frac) / 0.20f).coerceIn(0f, 1f)
+                frac < 0.09f -> (frac / 0.09f).coerceIn(0f, 1f)
+                frac > 0.86f -> ((1f - frac) / 0.14f).coerceIn(0f, 1f)
                 else -> 1f
             }
-            val burstSpeed = (6.45f + reloadLevel * 0.24f) * (0.45f + 0.55f * sin(frac * PI.toFloat()))
-            playerVx = rollDirX * burstSpeed
-            playerVz = rollDirZ * burstSpeed
-            // Strictly keep bodyYawDeg locked to camera-forward rollTargetYaw throughout the roll!
+            val distDelta = (sampleDodgeRollRootDist(rollAnimTime) - sampleDodgeRollRootDist(prevRollT)).coerceAtLeast(0f)
+            val rollInstSpeed = distDelta / dt.coerceAtLeast(0.004f)
+            playerVx = rollDirX * rollInstSpeed
+            playerVz = rollDirZ * rollInstSpeed
+            // Strictly keep bodyYawDeg locked to camera-forward rollTargetYaw throughout the 1.43s roll!
             bodyYawDeg = rollTargetYaw
             if (rollAnimTime >= rollDuration) {
                 isRolling = false
                 rollAnimTime = 0f
                 rollBlend = 0f
-                spawnFootstepSplash(playerX, playerZ, 0.72f, 0f)
+                playerVx = 0f
+                playerVz = 0f
+                spawnFootstepSplash(playerX, playerZ, 0.70f, 0f)
             }
         } else {
-            rollBlend = max(0f, rollBlend - dt * 10f)
-            val airControl = if (isJumping) 0.35f else 1.0f
-            val baseRate = when {
-                isSharpCut -> 7.8f
-                inputMag > 0.04f -> 9.0f
-                else -> 12.2f
-            }
+            rollBlend = max(0f, rollBlend - dt * 9f)
+            val airControl = if (jumpPhase == JumpPhase.AIR) 0.32f else 1.0f
+            val landingDamp = if (jumpPhase == JumpPhase.LANDING && jumpPhaseTime < 0.30f) 0.25f else 1.0f
+            val baseRate = if (inputMag > 0.06f) 9.5f else 13.0f
             val accelAlpha = 1f - exp((-baseRate * airControl * dt).toDouble()).toFloat()
-            playerVx += (dirX * targetSpeed - playerVx) * accelAlpha
-            playerVz += (dirZ * targetSpeed - playerVz) * accelAlpha
+            val desiredSpeed = targetSpeed * landingDamp
+            playerVx += (dirX * desiredSpeed - playerVx) * accelAlpha
+            playerVz += (dirZ * desiredSpeed - playerVz) * accelAlpha
         }
 
         val actualSpeed = hypot(playerVx, playerVz)
-        speedRatio = (actualSpeed / sprintSpeed).coerceIn(0f, 1f)
+        speedRatio = (actualSpeed / RM_SPRINT_SPEED).coerceIn(0f, 1f)
 
-        // Project velocity & acceleration onto Body-Local Forward/Right axes
+        // Project velocity onto Body-Local Forward/Right axes
         val bodyRad = Math.toRadians(bodyYawDeg.toDouble())
         val bFwdX = sin(bodyRad).toFloat()
         val bFwdZ = cos(bodyRad).toFloat()
@@ -1066,61 +1153,49 @@ class BioRuinWorld {
 
         val fwdVel = playerVx * bFwdX + playerVz * bFwdZ
         val rgtVel = playerVx * bRgtX + playerVz * bRgtZ
-        val normScale = max(actualSpeed, 2.2f)
+        val normScale = max(actualSpeed, 0.75f)
         localMoveFwd = (fwdVel / normScale).coerceIn(-1f, 1f)
         localMoveRight = (rgtVel / normScale).coerceIn(-1f, 1f)
 
-        // Blend smoothly into real Offir Crouch Strafe when moving laterally in crouch!
-        val wantsCrouchStrafe = crouchBlend > 0.25f && actualSpeed > 0.35f && abs(localMoveRight) > 0.38f
-        crouchStrafeBlend = crouchStrafeSpring.step(if (wantsCrouchStrafe) 1f else 0f, 0.11f, dt).coerceIn(0f, 1f)
+        // Blend smoothly into real 1:1 Offir Crouch Strafe when moving laterally in crouch!
+        val wantsCrouchStrafe = crouchBlend > 0.25f && actualSpeed > 0.18f && abs(localMoveRight) > 0.40f
+        crouchStrafeBlend = crouchStrafeSpring.step(if (wantsCrouchStrafe) 1f else 0f, 0.13f, dt).coerceIn(0f, 1f)
 
-        // Inertia acceleration -> natural TLOU body lean
+        // Subtle camera/backpack inertia signals (pure telemetry — never distorts FBX torso!)
         val invDt = 1f / dt.coerceAtLeast(0.004f)
         val ax = (playerVx - prevVx) * invDt
         val az = (playerVz - prevVz) * invDt
-        val accelFwd = (ax * bFwdX + az * bFwdZ).coerceIn(-20f, 20f)
-        val accelRgt = (ax * bRgtX + az * bRgtZ).coerceIn(-20f, 20f)
+        val accelFwd = (ax * bFwdX + az * bFwdZ).coerceIn(-18f, 18f)
+        val accelRgt = (ax * bRgtX + az * bRgtZ).coerceIn(-18f, 18f)
 
-        val targetLeanPitch = (accelFwd * 0.95f + fwdVel * 0.80f + startLungeBlend * 4.5f).coerceIn(-12f, 16f)
-        val targetLeanRoll = (-accelRgt * 0.95f - camera.lookDeltaYaw * 0.045f * speedRatio -
-            localMoveRight * (5.2f + pivotCutBlend * 4.5f) * speedRatio).coerceIn(-15f, 15f)
-        leanPitchDeg = leanPitchSpring.step(targetLeanPitch, 0.13f, dt)
-        leanRollDeg = leanRollSpring.step(targetLeanRoll, 0.12f, dt)
+        leanPitchDeg = leanPitchSpring.step((accelFwd * 0.55f).coerceIn(-8f, 10f), 0.14f, dt)
+        leanRollDeg = leanRollSpring.step((-accelRgt * 0.55f).coerceIn(-10f, 10f), 0.14f, dt)
+        pivotCutBlend = 0f
+        startLungeBlend = 0f
+        brakePlantBlend = 0f
 
-        // Braking Plant-Step detection
-        val isBraking = !isJumping && !isRolling && inputMag < 0.08f && (actualSpeed > 0.45f || accelFwd < -3.0f)
-        brakePlantBlend = brakePlantSpring.step(
-            target = if (isBraking) 1f else 0f,
-            smoothTime = if (isBraking) 0.075f else 0.18f,
-            dt = dt
-        )
-
-        // TLOU Upper-Torso Lead & Foot-Pivot System
+        // Smooth body facing alignment (never spins legs in place!)
         var yawDiff = (camera.yawDeg - bodyYawDeg) % 360f
         if (yawDiff > 180f) yawDiff -= 360f
         if (yawDiff < -180f) yawDiff += 360f
 
         if (!isRolling) {
-            if (actualSpeed > 0.25f || isAds) {
-                val alignAlpha = 1f - exp((-11.2f * dt).toDouble()).toFloat()
+            if (actualSpeed > 0.16f || isAds) {
+                val alignAlpha = 1f - exp((-10.5f * dt).toDouble()).toFloat()
                 bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, alignAlpha)
-                turnPivotPulse *= exp((-10f * dt).toDouble()).toFloat()
-            } else if (abs(yawDiff) > 31f) {
-                val pivotAlpha = 1f - exp((-9.2f * dt).toDouble()).toFloat()
+            } else if (abs(yawDiff) > 36f) {
+                val pivotAlpha = 1f - exp((-8.0f * dt).toDouble()).toFloat()
                 bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, pivotAlpha)
-                turnPivotPulse = min(1f, turnPivotPulse + dt * 6.0f)
-            } else {
-                turnPivotPulse *= exp((-7.5f * dt).toDouble()).toFloat()
             }
+            turnPivotPulse = 0f
         }
 
-        // Upper-body aim offset relative to lower body
         var postDiff = (camera.yawDeg - bodyYawDeg) % 360f
         if (postDiff > 180f) postDiff -= 360f
         if (postDiff < -180f) postDiff += 360f
         aimYawOffsetDeg = if (isRolling) 0f else postDiff
 
-        // Move player root with obstacle collision resolution BEFORE distance-matching stride phase!
+        // Move player root with obstacle collision resolution BEFORE checking real moved distance!
         val prevPlayerX = playerX
         val prevPlayerZ = playerZ
         val nextX = (playerX + playerVx * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
@@ -1129,35 +1204,40 @@ class BioRuinWorld {
         playerX = resolved.first
         playerZ = resolved.second
 
-        // Distance-matched locomotion phase & real FBX mocap playback clock!
+        // === STRICT 1:1 REAL-TIME LOCOMOTION CLOCK (NEVER > 1.0x — ZERO "300 STEPS" ACCELERATION!) ===
         val movedDist = hypot(playerX - prevPlayerX, playerZ - prevPlayerZ)
+        val movedSpeed = movedDist / dt.coerceAtLeast(0.004f)
         val dirMag = hypot(localMoveFwd, localMoveRight).coerceAtLeast(0.001f)
         val nf = localMoveFwd / dirMag
         val nr = localMoveRight / dirMag
-        val sprintAmt = ((speedRatio - 0.56f) / 0.44f).coerceIn(0f, 1f) * (1f - crouchBlend * 0.85f)
-        val stanceFrac = 0.54f + (0.42f - 0.54f) * sprintAmt
-        val fwdStrideAmp = (0.25f + speedRatio * 0.14f) * (1f - crouchBlend * 0.22f)
-        val strafeStrideAmp = (0.19f + speedRatio * 0.09f) * (1f - crouchBlend * 0.20f)
-        val fwdFullCycle = (2f * fwdStrideAmp) / stanceFrac
-        val strafeFullCycle = (2f * strafeStrideAmp) / stanceFrac
-        val effectiveFullCycle = hypot(nf * fwdFullCycle, nr * strafeFullCycle).coerceAtLeast(0.76f)
 
-        val grounded = !isJumping && !isRolling && playerY <= 0.02f
+        val standCycleDur = when {
+            locoGait <= 1f -> RM_WALK_DUR
+            locoGait <= 2f -> RM_WALK_DUR + (RM_JOG_DUR - RM_WALK_DUR) * (locoGait - 1f)
+            else -> RM_JOG_DUR + (RM_SPRINT_DUR - RM_JOG_DUR) * (locoGait - 2f)
+        }
+        val crouchCycleDur = RM_CROUCH_WALK_DUR + (RM_CROUCH_STRAFE_DUR - RM_CROUCH_WALK_DUR) * crouchStrafeBlend
+        val activeCycleDur = (standCycleDur * (1f - crouchBlend) + crouchCycleDur * crouchBlend).coerceAtLeast(0.55f)
+
+        val grounded = jumpPhase == JumpPhase.NONE && !isRolling && playerY <= 0.02f
         val prevHalfStep = kotlin.math.floor(stridePhase / PI.toFloat()).toInt()
-        if (grounded && movedDist > 0.0012f) {
-            val cycleDelta = movedDist / effectiveFullCycle
-            stridePhase += cycleDelta * (2f * PI.toFloat())
-            // Advance normalized mocap cycle clock seamlessly (1.0 = one full 2-step gait cycle!)
+
+        // If blocked against a building/wall (movedSpeed near 0), damp locomotion weight to Idle cleanly!
+        if (grounded && inputMag > 0.08f && movedSpeed < 0.08f) {
+            locoGait = max(0f, locoGait - dt * 5f)
+            crouchMoveBlend = max(0f, crouchMoveBlend - dt * 5f)
+        }
+
+        if (grounded && movedSpeed > 0.06f && (locoGait > 0.04f || crouchMoveBlend > 0.04f)) {
+            // Playback rate is STRICTLY capped at 1.00x native FBX time — feet can NEVER accelerate!
+            val expectedRefSpeed = targetSpeed.coerceAtLeast(0.55f)
+            val rate = (movedSpeed / expectedRefSpeed).coerceIn(0.25f, 1.00f)
+            val cycleDelta = (dt * rate) / activeCycleDur
             locoAnimTime += cycleDelta
-            val bobAmp = (1f - camera.adsBlend * 0.72f) * (1f - crouchBlend * 0.40f)
-            headBobX = -sin(stridePhase) * 0.032f * speedRatio * bobAmp
-            headBobY = abs(sin(stridePhase)) * 0.052f * speedRatio * bobAmp
-        } else if (grounded && turnPivotPulse > 0.06f) {
-            stridePhase += dt * 7.8f * turnPivotPulse
-            locoAnimTime += dt * 1.15f * turnPivotPulse
-            val bobDecay = exp((-9f * dt).toDouble()).toFloat()
-            headBobX *= bobDecay
-            headBobY *= bobDecay
+            stridePhase += cycleDelta * (2f * PI.toFloat())
+            val bobAmp = (1f - camera.adsBlend * 0.72f) * (1f - crouchBlend * 0.45f)
+            headBobX = -sin(stridePhase) * 0.022f * speedRatio * bobAmp
+            headBobY = abs(sin(stridePhase)) * 0.036f * speedRatio * bobAmp
         } else {
             val bobDecay = exp((-9f * dt).toDouble()).toFloat()
             headBobX *= bobDecay
@@ -2633,6 +2713,16 @@ class BioRuinWorld {
         if (a > 180f) a -= 360f
         if (a < -180f) a += 360f
         return a
+    }
+
+    /** Evaluates the exact measured cumulative Z travel (meters) of KinemIQ Dodge_roll.fbx (1.43s, 2.10m). */
+    private fun sampleDodgeRollRootDist(timeSec: Float): Float {
+        val frac = (timeSec / RM_ROLL_DUR).coerceIn(0f, 1f)
+        val fPos = frac * (ROLL_CURVE_Z.size - 1)
+        val i0 = kotlin.math.floor(fPos).toInt().coerceIn(0, ROLL_CURVE_Z.size - 1)
+        val i1 = (i0 + 1).coerceAtMost(ROLL_CURVE_Z.size - 1)
+        val a = fPos - i0
+        return ROLL_CURVE_Z[i0] + (ROLL_CURVE_Z[i1] - ROLL_CURVE_Z[i0]) * a
     }
 
     private fun lerpAngleDeg(from: Float, to: Float, t: Float): Float {

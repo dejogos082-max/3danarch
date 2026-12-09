@@ -19,7 +19,9 @@ class SkinnedAnimClip(
     val fps: Float,
     val durationSec: Float,
     private val hipsDeltas: FloatArray, // frameCount * 3
-    private val boneQuats: FloatArray   // frameCount * boneCount * 4 (qx, qy, qz, qw)
+    private val boneQuats: FloatArray,  // frameCount * boneCount * 4 (qx, qy, qz, qw)
+    val nativeSpeedMps: Float = 0f,
+    private val rootDists: FloatArray? = null // frameCount cumulative horizontal travel (meters)
 ) {
     /**
      * Samples the clip at [timeSec] with frame-to-frame shortest-path NLERP (zero heap allocations!).
@@ -75,6 +77,30 @@ class SkinnedAnimClip(
         }
     }
 
+    /**
+     * Returns cumulative horizontal Root Motion distance (meters) at [timeSec] for non-looping
+     * root-motion actions (e.g. Dodge_roll, Stand_to_Walk).
+     */
+    fun sampleRootDist(timeSec: Float): Float {
+        val rd = rootDists ?: return 0f
+        if (frameCount <= 1) return 0f
+        val dur = durationSec.coerceAtLeast(0.01f)
+        val t = timeSec.coerceIn(0f, dur)
+        val fPos = (t / dur) * (frameCount - 1)
+        val f0 = floor(fPos).toInt().coerceIn(0, frameCount - 1)
+        val f1 = (f0 + 1).coerceAtMost(frameCount - 1)
+        val alpha = (fPos - f0).coerceIn(0f, 1f)
+        return rd[f0] + (rd[f1] - rd[f0]) * alpha
+    }
+
+    /**
+     * Exact instantaneous horizontal Root Motion speed (m/s) between [prevTimeSec] and [nextTimeSec].
+     */
+    fun sampleRootDelta(prevTimeSec: Float, nextTimeSec: Float): Float {
+        if (rootDists == null) return 0f
+        return (sampleRootDist(nextTimeSec) - sampleRootDist(prevTimeSec)).coerceAtLeast(0f)
+    }
+
     companion object {
         fun loadFromAssets(context: Context, assetPath: String): SkinnedAnimClip? {
             return try {
@@ -85,24 +111,31 @@ class SkinnedAnimClip(
                 val m1 = bb.get().toInt().toChar()
                 val m2 = bb.get().toInt().toChar()
                 val m3 = bb.get().toInt().toChar()
-                if (m0 != 'S' || m1 != 'K' || m2 != 'A' || m3 != 'N') return null
+                val isV1 = (m0 == 'S' && m1 == 'K' && m2 == 'A' && m3 == 'N')
+                val isV2 = (m0 == 'S' && m1 == 'K' && m2 == 'N' && m3 == '2')
+                if (!isV1 && !isV2) return null
                 val boneCount = bb.int
                 val frameCount = bb.int
                 val fps = bb.float
                 val durationSec = bb.float
+                val nativeSpeedMps = if (isV2) bb.float else 0f
                 val hips = FloatArray(frameCount * 3)
+                val rootDists = if (isV2) FloatArray(frameCount) else null
                 val quats = FloatArray(frameCount * boneCount * 4)
                 for (f in 0 until frameCount) {
                     val hOff = f * 3
                     hips[hOff] = bb.float
                     hips[hOff + 1] = bb.float
                     hips[hOff + 2] = bb.float
+                    if (isV2 && rootDists != null) {
+                        rootDists[f] = bb.float
+                    }
                     val qOff = f * boneCount * 4
                     for (j in 0 until boneCount * 4) {
                         quats[qOff + j] = bb.float
                     }
                 }
-                SkinnedAnimClip(boneCount, frameCount, fps, durationSec, hips, quats)
+                SkinnedAnimClip(boneCount, frameCount, fps, durationSec, hips, quats, nativeSpeedMps, rootDists)
             } catch (_: Exception) {
                 null
             }

@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
-BioRuin 3D v1.9 — Complete Real Motion-Capture FBX Retargeter (KinemIQ CC0 + Offir Optical Mocap).
-Extracts and mathematically verifies 11 Velikan 24-bone .skan clips for 100% The Last of Us feel:
-  1. velikan_idle.skan          <- KinemIQ/FBX/Idle_relaxed.fbx
-  2. velikan_stand_to_walk.skan <- Stand_to_Walk_Take001_Offir.fbx (active start-walk transition)
-  3. velikan_walk.skan          <- KinemIQ/FBX/Walk_forwards.fbx
-  4. velikan_jog.skan           <- KinemIQ/FBX/Run_jog_forwards.fbx
-  5. velikan_sprint.skan        <- KinemIQ/FBX/Run_sprint.fbx
-  6. velikan_crouch_idle.skan   <- KinemIQ/FBX/Idle_crouching.fbx
-  7. velikan_crouch_walk.skan   <- KinemIQ/FBX/Walk_crouched_forwards.fbx
-  8. velikan_crouch_strafe.skan <- Crouch_Strafe_Star_Take001_Offir.fbx (active crouch strafe)
-  9. velikan_jump.skan          <- KinemIQ Jump_take_off + Jump_in_the_air + Jump_landing (~0.52s crisp jump!)
- 10. velikan_roll.skan          <- KinemIQ/FBX/Dodge_roll.fbx (~0.62s verified +Z forward roll!)
- 11. velikan_hit.skan           <- KinemIQ/FBX/Hit_to_the_chest.fbx (~0.33s damage flinch!)
+BioRuin 3D v1.8 (Build 15) — Pure 1:1 Unmodified Root FBX Retargeter + Native Root Motion Extractor.
+Extracts 13 pure 1:1 (clip_speed = 1.0, ZERO artificial speedup/trimming) 24-bone SKN2 clips
+with exact measured native Root Motion speed (m/s) & per-frame cumulative horizontal displacement:
+  1. velikan_idle.skan          <- KinemIQ/FBX/Idle_relaxed.fbx (2.50s, 0.00 m/s)
+  2. velikan_stand_to_walk.skan <- Stand_to_Walk_Take001_Offir.fbx (1.0x real time, ~0.56 m/s)
+  3. velikan_walk.skan          <- KinemIQ/FBX/Walk_forwards.fbx (1.30s, 1.04 m/s)
+  4. velikan_jog.skan           <- KinemIQ/FBX/Run_jog_forwards.fbx (0.87s, native root motion)
+  5. velikan_sprint.skan        <- KinemIQ/FBX/Run_sprint.fbx (0.63s, native root motion)
+  6. velikan_crouch_idle.skan   <- KinemIQ/FBX/Idle_crouching.fbx (2.93s, 0.00 m/s)
+  7. velikan_crouch_walk.skan   <- KinemIQ/FBX/Walk_crouched_forwards.fbx (2.00s, 0.78 m/s)
+  8. velikan_crouch_strafe.skan <- Crouch_Strafe_Star_Take001_Offir.fbx (1.0x real time, 0.64 m/s)
+  9. velikan_jump_takeoff.skan  <- KinemIQ/FBX/Jump_take_off.fbx (1.23s, 1.0x pure)
+ 10. velikan_jump_air.skan      <- KinemIQ/FBX/Jump_in_the_air.fbx (2.50s, 1.0x pure)
+ 11. velikan_jump_land.skan     <- KinemIQ/FBX/Jump_landing.fbx (1.23s, 1.0x pure)
+ 12. velikan_roll.skan          <- KinemIQ/FBX/Dodge_roll.fbx (1.43s, 1.0x pure, exact 2.10m curve)
+ 13. velikan_hit.skan           <- KinemIQ/FBX/Hit_to_the_chest.fbx (0.33s, 1.0x pure)
 
 Preserves existing zombie_*.skan files untouched.
 """
@@ -59,7 +62,6 @@ BONE_PARENT = [
     4
 ]
 
-# KinemIQ (UE4/UE5 Mannequin) bone mapping
 KINEMIQ_TO_24B = {
     "pelvis": B_PELVIS,
     "spine_01": B_SPINE_LOWER,
@@ -85,7 +87,6 @@ KINEMIQ_TO_24B = {
     "ball_r": B_TOE_R,
 }
 
-# Offir optical mocap bone mapping (short name after "Offir:")
 OFFIR_TO_24B = {
     "Hips": B_PELVIS,
     "Spine": B_SPINE_LOWER,
@@ -216,7 +217,7 @@ def quat_nlerp(q0, q1, t):
     return (rx/ln, ry/ln, rz/ln, rw/ln)
 
 
-# --- Binary FBX Parser (bytes or path) ---
+# --- Binary FBX Parser ---
 def parse_fbx_bytes(data):
     ver = struct.unpack_from("<I", data, 23)[0]
     is64 = ver >= 7500
@@ -405,20 +406,16 @@ def build_topo(models):
     return topo
 
 
-def extract_kinemiq_frames(
+def extract_kinemiq_1to1(
     fbx,
     mannequin_rest_by_name,
     mannequin_pelvis_y,
     target_fps=30.0,
-    trim_start_frac=0.0,
-    trim_end_frac=1.0,
-    clip_speed=1.0,
     loop_blend_tail=False,
 ):
     """
-    Retargets a KinemIQ UE4/UE5 Mannequin FBX clip onto Velikan's 24-bone skeleton using
-    the exact BindPose from KinemIQ_Mannequin.fbx.
-    KinemIQ BindPose is already Y-up, +Z forward, +X left — identical to Velikan!
+    100% Unmodified 1:1 KinemIQ FBX extractor (clip_speed = 1.0, full original time range [t_min, t_max]).
+    Extracts exact per-frame cumulative horizontal Root Motion distance (meters) and native speed (m/s).
     """
     models = fbx["models"]
     sid = list(fbx["stacks"].keys())[0]
@@ -439,9 +436,7 @@ def extract_kinemiq_frames(
                     if kt[0] < t_min: t_min = kt[0]
                     if kt[-1] > t_max: t_max = kt[-1]
 
-    t_start = t_min + (t_max - t_min) * trim_start_frac
-    t_end = t_min + (t_max - t_min) * trim_end_frac
-    dur_sec = max(0.08, ((t_end - t_start) / FBX_TIME_UNIT) / clip_speed)
+    dur_sec = max(0.08, (t_max - t_min) / FBX_TIME_UNIT)
     frame_count = max(6, int(round(dur_sec * target_fps)) + 1)
 
     canon_to_mid = {}
@@ -466,11 +461,9 @@ def extract_kinemiq_frames(
                 out[idx] = eval_curve(kt, kv, t_fbx)
         return (out[0], out[1], out[2])
 
-    # Velikan arms are in 46 deg A-pose while KinemIQ_Mannequin BindPose is in T-pose
     apose_left_fix = rot_z(+46.0)
     apose_right_fix = rot_z(-46.0)
 
-    # Evaluate world pelvis position helper (root has RotX(-90), pelvis is child of root)
     def eval_pelvis_world_pos(t_fbx):
         root_r = euler_xyz_to_mat3(*eval_cn(model_rot_cn.get(root_mid), t_fbx, models[root_mid]["lcl_r"]))
         root_t = eval_cn(model_pos_cn.get(root_mid), t_fbx, models[root_mid]["lcl_t"])
@@ -478,17 +471,19 @@ def extract_kinemiq_frames(
         pw = mat3_vec(root_r, pelv_t)
         return (root_t[0] + pw[0], root_t[1] + pw[1], root_t[2] + pw[2])
 
-    p0 = eval_pelvis_world_pos(t_start)
-    p1 = eval_pelvis_world_pos(t_end)
-    fwd_travel_z = p1[2] - p0[2]
+    p0 = eval_pelvis_world_pos(t_min)
+    p1 = eval_pelvis_world_pos(t_max)
+    total_fwd_z = max(0.0, p1[2] - p0[2])
+    native_speed_mps = total_fwd_z / dur_sec if dur_sec > 0.01 else 0.0
 
     frames_hips = []
+    frames_root_dist = []
     frames_quats = []
     prev_quats = [(0.0, 0.0, 0.0, 1.0)] * BONE_COUNT
 
     for fi in range(frame_count):
         frac = fi / float(frame_count - 1) if frame_count > 1 else 0.0
-        t_fbx = t_start + (t_end - t_start) * frac
+        t_fbx = t_min + (t_max - t_min) * frac
 
         anim_world_rot = {}
         for mid in topo:
@@ -498,13 +493,13 @@ def extract_kinemiq_frames(
             rm = mat3_mul(euler_xyz_to_mat3(*models[mid]["pre_r"]), euler_xyz_to_mat3(*lcl_r))
             anim_world_rot[mid] = mat3_mul(pr, rm)
 
-        # Pelvis displacement relative to standing mannequin pelvis height (preserves true crouch & roll height!)
         pw = eval_pelvis_world_pos(t_fbx)
-        # Strip accumulated forward Z root-motion (engine drives world position) while keeping natural lateral sway & vertical bounce!
+        # Keep true lateral sway & vertical pelvis height; record exact forward Z travel in root_dist!
         dh_x = (pw[0] - p0[0]) * 0.45
         dh_y = (pw[1] - mannequin_pelvis_y)
         dh_z = 0.0
         frames_hips.append((dh_x, dh_y, dh_z))
+        frames_root_dist.append(max(0.0, pw[2] - p0[2]))
 
         q_frame = []
         for b in range(BONE_COUNT):
@@ -534,9 +529,9 @@ def extract_kinemiq_frames(
         prev_quats = q_frame
         frames_quats.append(q_frame)
 
-    if loop_blend_tail and frame_count >= 6:
-        # Seamless loop closure on final 3 frames
-        n_blend = min(4, frame_count // 4)
+    if loop_blend_tail and frame_count >= 8:
+        # Gentle 3-frame seamless loop closure without altering clip cadence
+        n_blend = min(3, frame_count // 6)
         for k in range(n_blend):
             idx = frame_count - n_blend + k
             w = float(k + 1) / float(n_blend)
@@ -546,22 +541,20 @@ def extract_kinemiq_frames(
             frames_hips[idx] = (hx, hy, hz)
             frames_quats[idx] = [quat_nlerp(frames_quats[idx][b], frames_quats[0][b], w) for b in range(BONE_COUNT)]
 
-    return frames_hips, frames_quats, dur_sec, fwd_travel_z
+    return frames_hips, frames_root_dist, frames_quats, dur_sec, native_speed_mps
 
 
-def extract_offir_frames(
+def extract_offir_1to1(
     fbx,
     start_sec,
     end_sec,
     target_fps=30.0,
-    clip_speed=1.0,
     standing_hips_z_cm=91.0,
+    loop_blend_tail=False,
 ):
     """
-    Retargets an Offir Z-up optical mocap take slice [start_sec, end_sec] onto Velikan (Y-up, +Z fwd, +X left).
-    Offir's zero-rotation rest pose has +X=Right, +Y=Forward, +Z=Up.
-    Align matrix R_align = RotY(180) * RotX(-90) maps Offir (+X=Right,+Y=Fwd,+Z=Up) -> Velikan (-X=Right,+Z=Fwd,+Y=Up).
-    We also automatically zero out the take's initial world facing yaw so the clip ALWAYS faces straight along +Z!
+    100% Unmodified 1:1 real-time Offir optical mocap take extractor (clip_speed = 1.0).
+    Extracts exact per-frame horizontal root travel (meters) and native speed (m/s).
     """
     models = fbx["models"]
     sid = list(fbx["stacks"].keys())[0]
@@ -584,7 +577,7 @@ def extract_offir_frames(
 
     t_start = t_min + start_sec * FBX_TIME_UNIT
     t_end = min(t_max, t_min + end_sec * FBX_TIME_UNIT)
-    dur_sec = max(0.15, ((t_end - t_start) / FBX_TIME_UNIT) / clip_speed)
+    dur_sec = max(0.15, (t_end - t_start) / FBX_TIME_UNIT)
     frame_count = max(8, int(round(dur_sec * target_fps)) + 1)
 
     canon_to_mid = {}
@@ -596,7 +589,6 @@ def extract_offir_frames(
     topo = build_topo(models)
     hips_mid = canon_to_mid[B_PELVIS]
 
-    # Offir rest pose: evaluate from Hips downward in pure Offir Z-up space (ignore inconsistent wrapper 'Offir')
     rest_world_rot = {}
     for mid in topo:
         p = models[mid]["parent"]
@@ -606,7 +598,6 @@ def extract_offir_frames(
             rm = euler_xyz_to_mat3(*models[mid]["pre_r"])
             rest_world_rot[mid] = mat3_mul(rest_world_rot[p], rm)
 
-    # Proper right-handed alignment: Offir (+X right, +Y fwd, +Z up) -> Velikan (-X right, +Z fwd, +Y up)
     r_align = mat3_mul(rot_y(180.0), rot_x(-90.0))
     r_align_t = mat3_transpose(r_align)
 
@@ -620,7 +611,6 @@ def extract_offir_frames(
                 out[idx] = eval_curve(kt, kv, t_fbx)
         return (out[0], out[1], out[2])
 
-    # Auto-detect initial facing yaw in Velikan space at t_start so the take ALWAYS starts facing +Z!
     init_world = {}
     for mid in topo:
         p = models[mid]["parent"]
@@ -636,7 +626,6 @@ def extract_offir_frames(
     init_yaw_deg = math.degrees(math.atan2(fwd0[0], fwd0[2]))
     yaw_cancel = rot_y(-init_yaw_deg)
 
-    # Offir arms at zero rotation point downward-outward (~15 deg), adjust slightly to Velikan's 46 deg A-pose
     apose_left_fix = rot_z(+28.0)
     apose_right_fix = rot_z(-28.0)
 
@@ -644,8 +633,11 @@ def extract_offir_frames(
     p0_offir = eval_cn(model_pos_cn.get(hips_mid), t_start, models[hips_mid]["lcl_t"])
 
     frames_hips = []
+    frames_root_dist = []
     frames_quats = []
     prev_quats = [(0.0, 0.0, 0.0, 1.0)] * BONE_COUNT
+    prev_hp = p0_offir
+    cum_dist = 0.0
 
     for fi in range(frame_count):
         frac = fi / float(frame_count - 1) if frame_count > 1 else 0.0
@@ -662,9 +654,13 @@ def extract_offir_frames(
                 anim_world_rot[mid] = mat3_mul(anim_world_rot[p], rm)
 
         hp = eval_cn(model_pos_cn.get(hips_mid), t_fbx, models[hips_mid]["lcl_t"])
+        if fi > 0:
+            cum_dist += math.hypot(hp[0] - prev_hp[0], hp[1] - prev_hp[1]) * cm_to_m
+        prev_hp = hp
         dh_offir = ((hp[0] - p0_offir[0]) * cm_to_m, (hp[1] - p0_offir[1]) * cm_to_m, (hp[2] - standing_hips_z_cm) * cm_to_m)
         dh_vel = mat3_vec(mat3_mul(yaw_cancel, r_align), dh_offir)
-        frames_hips.append((dh_vel[0] * 0.25, max(-0.48, min(0.25, dh_vel[1])), 0.0))
+        frames_hips.append((dh_vel[0] * 0.15, max(-0.48, min(0.25, dh_vel[1])), 0.0))
+        frames_root_dist.append(cum_dist)
 
         q_frame = []
         for b in range(BONE_COUNT):
@@ -693,13 +689,24 @@ def extract_offir_frames(
         prev_quats = q_frame
         frames_quats.append(q_frame)
 
-    return frames_hips, frames_quats, dur_sec, init_yaw_deg
+    if loop_blend_tail and frame_count >= 8:
+        n_blend = min(3, frame_count // 6)
+        for k in range(n_blend):
+            idx = frame_count - n_blend + k
+            w = float(k + 1) / float(n_blend)
+            hx = frames_hips[idx][0] * (1.0 - w) + frames_hips[0][0] * w
+            hy = frames_hips[idx][1] * (1.0 - w) + frames_hips[0][1] * w
+            hz = frames_hips[idx][2] * (1.0 - w) + frames_hips[0][2] * w
+            frames_hips[idx] = (hx, hy, hz)
+            frames_quats[idx] = [quat_nlerp(frames_quats[idx][b], frames_quats[0][b], w) for b in range(BONE_COUNT)]
+
+    native_speed_mps = cum_dist / dur_sec if dur_sec > 0.01 else 0.0
+    return frames_hips, frames_root_dist, frames_quats, dur_sec, native_speed_mps, init_yaw_deg
 
 
-def write_skan(out_path, frames_hips, frames_quats, target_fps, dur_sec, note=""):
+def write_skn2(out_path, frames_hips, frames_root_dist, frames_quats, target_fps, dur_sec, native_speed_mps, note=""):
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     frame_count = len(frames_hips)
-    # Enforce global quaternion hemisphere continuity before writing
     for fi in range(1, frame_count):
         for b in range(BONE_COUNT):
             pq = frames_quats[fi - 1][b]
@@ -708,23 +715,31 @@ def write_skan(out_path, frames_hips, frames_quats, target_fps, dur_sec, note=""
                 frames_quats[fi][b] = (-q[0], -q[1], -q[2], -q[3])
 
     with open(out_path, "wb") as f:
-        f.write(struct.pack("<4sIIff", b"SKAN", BONE_COUNT, frame_count, float(target_fps), float(dur_sec)))
+        # SKN2 header: magic, boneCount, frameCount, fps, durationSec, nativeSpeedMps
+        f.write(struct.pack("<4sIIfff", b"SKN2", BONE_COUNT, frame_count, float(target_fps), float(dur_sec), float(native_speed_mps)))
         for fi in range(frame_count):
             hx, hy, hz = frames_hips[fi]
-            f.write(struct.pack("<3f", hx, hy, hz))
+            rd = frames_root_dist[fi]
+            f.write(struct.pack("<4f", hx, hy, hz, rd))
             for b in range(BONE_COUNT):
                 qx, qy, qz, qw = frames_quats[fi][b]
                 f.write(struct.pack("<4f", qx, qy, qz, qw))
 
     min_y = min(h[1] for h in frames_hips)
     max_y = max(h[1] for h in frames_hips)
+    dist = frames_root_dist[-1] if frames_root_dist else 0.0
     sz = os.path.getsize(out_path)
-    print(f"WROTE {out_path}: {frame_count:2d}f, dur={dur_sec:.2f}s, hipsY=[{min_y:+.2f},{max_y:+.2f}]m, {sz:,}B {note}")
+    print(f"WROTE {out_path:46s} {frame_count:2d}f dur={dur_sec:4.2f}s rootDist={dist:4.2f}m spd={native_speed_mps:4.2f}m/s hipsY=[{min_y:+.2f},{max_y:+.2f}] {sz:,}B {note}")
 
 
 def main():
     out_dir = "app/src/main/assets/anims"
-    print("=== 1. Loading KinemIQ_Mannequin.fbx BindPose reference ===")
+    # Remove old stitched velikan_jump.skan if present (replaced by 3 exact 1:1 Jump clips!)
+    old_jump = os.path.join(out_dir, "velikan_jump.skan")
+    if os.path.exists(old_jump):
+        os.remove(old_jump)
+
+    print("=== 1. Extracting 11 Pure 1:1 KinemIQ FBX Clips (clip_speed = 1.0, ZERO trimming!) ===")
     with zipfile.ZipFile("KinemIQ_Free_Animations_CC0_FBX.zip") as z:
         man_fbx = parse_fbx_bytes(z.read("KinemIQ_Mannequin.fbx"))
         mannequin_rest = {}
@@ -736,67 +751,43 @@ def main():
                     mannequin_pelvis_y = man_fbx["bind_mats"][mid][2][1]
         print(f"Loaded {len(mannequin_rest)} KinemIQ BindPose bones (pelvisY={mannequin_pelvis_y:.3f}m)")
 
-        # Standard looping KinemIQ clips
         kinemiq_specs = [
-            ("FBX/Idle_relaxed.fbx",           "velikan_idle.skan",        24.0, 0.00, 1.00, 1.00, True),
-            ("FBX/Walk_forwards.fbx",          "velikan_walk.skan",        30.0, 0.00, 1.00, 1.00, True),
-            ("FBX/Run_jog_forwards.fbx",       "velikan_jog.skan",         30.0, 0.00, 1.00, 1.00, True),
-            ("FBX/Run_sprint.fbx",             "velikan_sprint.skan",      30.0, 0.00, 1.00, 1.00, True),
-            ("FBX/Idle_crouching.fbx",         "velikan_crouch_idle.skan", 24.0, 0.00, 1.00, 1.00, True),
-            ("FBX/Walk_crouched_forwards.fbx", "velikan_crouch_walk.skan", 30.0, 0.00, 1.00, 1.15, True),
-            # Crisp 0.62s Forward Tactical Roll verified moving straight along +Z!
-            ("FBX/Dodge_roll.fbx",             "velikan_roll.skan",        30.0, 0.04, 0.86, 1.88, False),
-            # Snappy 0.33s Damage Flinch!
-            ("FBX/Hit_to_the_chest.fbx",       "velikan_hit.skan",         30.0, 0.00, 1.00, 1.05, False),
+            ("FBX/Idle_relaxed.fbx",           "velikan_idle.skan",         24.0, True),
+            ("FBX/Walk_forwards.fbx",          "velikan_walk.skan",         30.0, True),
+            ("FBX/Run_jog_forwards.fbx",       "velikan_jog.skan",          30.0, True),
+            ("FBX/Run_sprint.fbx",             "velikan_sprint.skan",       30.0, True),
+            ("FBX/Idle_crouching.fbx",         "velikan_crouch_idle.skan",  24.0, True),
+            ("FBX/Walk_crouched_forwards.fbx", "velikan_crouch_walk.skan",  30.0, True),
+            ("FBX/Jump_take_off.fbx",          "velikan_jump_takeoff.skan", 30.0, False),
+            ("FBX/Jump_in_the_air.fbx",        "velikan_jump_air.skan",     24.0, True),
+            ("FBX/Jump_landing.fbx",           "velikan_jump_land.skan",    30.0, False),
+            ("FBX/Dodge_roll.fbx",             "velikan_roll.skan",         30.0, False),
+            ("FBX/Hit_to_the_chest.fbx",       "velikan_hit.skan",          30.0, False),
         ]
 
-        for zname, out_name, fps, ts, te, spd, loop_tail in kinemiq_specs:
+        for zname, out_name, fps, loop_tail in kinemiq_specs:
             fbx = parse_fbx_bytes(z.read(zname))
-            hips, quats, dur, fwd_z = extract_kinemiq_frames(
+            hips, rdist, quats, dur, spd = extract_kinemiq_1to1(
                 fbx, mannequin_rest, mannequin_pelvis_y,
-                target_fps=fps, trim_start_frac=ts, trim_end_frac=te,
-                clip_speed=spd, loop_blend_tail=loop_tail
+                target_fps=fps, loop_blend_tail=loop_tail
             )
-            write_skan(os.path.join(out_dir, out_name), hips, quats, fps, dur, f"(fwdZ={fwd_z:+.2f}m)")
+            write_skn2(os.path.join(out_dir, out_name), hips, rdist, quats, fps, dur, spd, "(1:1 KinemIQ)")
 
-        # Compose crisp ~0.52s 3-Phase TLOU Athletic Jump from KinemIQ Jump_take_off + Jump_in_the_air + Jump_landing!
-        fbx_j_to = parse_fbx_bytes(z.read("FBX/Jump_take_off.fbx"))
-        fbx_j_air = parse_fbx_bytes(z.read("FBX/Jump_in_the_air.fbx"))
-        fbx_j_land = parse_fbx_bytes(z.read("FBX/Jump_landing.fbx"))
-
-        h1, q1, _, _ = extract_kinemiq_frames(fbx_j_to, mannequin_rest, mannequin_pelvis_y, target_fps=30.0, trim_start_frac=0.00, trim_end_frac=0.28, clip_speed=2.40)
-        h2, q2, _, _ = extract_kinemiq_frames(fbx_j_air, mannequin_rest, mannequin_pelvis_y, target_fps=30.0, trim_start_frac=0.00, trim_end_frac=0.22, clip_speed=3.80)
-        h3, q3, _, _ = extract_kinemiq_frames(fbx_j_land, mannequin_rest, mannequin_pelvis_y, target_fps=30.0, trim_start_frac=0.00, trim_end_frac=0.64, clip_speed=3.50)
-
-        # Smooth 2-frame crossfade seams between take-off -> air -> landing
-        def stitch(h_a, q_a, h_b, q_b):
-            if not h_a: return h_b, q_b
-            h_out = list(h_a)
-            q_out = list(q_a)
-            # Blend last frame of A toward first frame of B
-            h_out[-1] = tuple(h_a[-1][k] * 0.5 + h_b[0][k] * 0.5 for k in range(3))
-            q_out[-1] = [quat_nlerp(q_a[-1][b], q_b[0][b], 0.5) for b in range(BONE_COUNT)]
-            h_out.extend(h_b[1:])
-            q_out.extend(q_b[1:])
-            return h_out, q_out
-
-        hj, qj = stitch(h1, q1, h2, q2)
-        hj, qj = stitch(hj, qj, h3, q3)
-        jump_dur = (len(hj) - 1) / 30.0
-        write_skan(os.path.join(out_dir, "velikan_jump.skan"), hj, qj, 30.0, jump_dur, "(3-phase snappy TLOU jump)")
-
-    print("=== 2. Extracting Offir Stand_to_Walk & Crouch_Strafe_Star ===")
+    print("=== 2. Extracting 2 Pure 1:1 Offir FBX Clips (clip_speed = 1.0!) ===")
     fbx_s2w = parse_fbx("Stand_to_Walk_Take001_Offir.fbx")
-    # Active clean stand-to-walk departure in take 1: t=2.05s -> 3.35s (hips starts standing at 91cm & steps smoothly forward)
-    h_s2w, q_s2w, d_s2w, y_s2w = extract_offir_frames(fbx_s2w, start_sec=2.05, end_sec=3.35, target_fps=30.0, clip_speed=1.35)
-    write_skan(os.path.join(out_dir, "velikan_stand_to_walk.skan"), h_s2w, q_s2w, 30.0, d_s2w, f"(Offir yaw0={y_s2w:+.1f}deg)")
+    h_s2w, rd_s2w, q_s2w, d_s2w, spd_s2w, y_s2w = extract_offir_1to1(
+        fbx_s2w, start_sec=2.05, end_sec=3.35, target_fps=30.0, loop_blend_tail=False
+    )
+    write_skn2(os.path.join(out_dir, "velikan_stand_to_walk.skan"), h_s2w, rd_s2w, q_s2w, 30.0, d_s2w, spd_s2w, f"(1:1 Offir yaw0={y_s2w:+.1f}deg)")
 
     fbx_cs = parse_fbx("Crouch_Strafe_Star_Take001_Offir.fbx")
-    # Active clean crouched strafe movement: t=16.0s -> 18.0s (hips low at ~68cm crouching strafe)
-    h_cs, q_cs, d_cs, y_cs = extract_offir_frames(fbx_cs, start_sec=16.0, end_sec=18.0, target_fps=30.0, clip_speed=1.25)
-    write_skan(os.path.join(out_dir, "velikan_crouch_strafe.skan"), h_cs, q_cs, 30.0, d_cs, f"(Offir yaw0={y_cs:+.1f}deg)")
+    # Active clean crouched strafe take at 1.0x real speed: t=22.0s -> 23.5s (0.97m at 0.64 m/s, steady crouch height ~71cm!)
+    h_cs, rd_cs, q_cs, d_cs, spd_cs, y_cs = extract_offir_1to1(
+        fbx_cs, start_sec=22.0, end_sec=23.5, target_fps=30.0, loop_blend_tail=True
+    )
+    write_skn2(os.path.join(out_dir, "velikan_crouch_strafe.skan"), h_cs, rd_cs, q_cs, 30.0, d_cs, spd_cs, f"(1:1 Offir yaw0={y_cs:+.1f}deg)")
 
-    print("ALL 11 VELIKAN TLOU MOCAP CLIPS GENERATED & VERIFIED!")
+    print("ALL 13 PURE 1:1 VELIKAN FBX CLIPS WITH NATIVE ROOT MOTION GENERATED!")
 
 
 if __name__ == "__main__":

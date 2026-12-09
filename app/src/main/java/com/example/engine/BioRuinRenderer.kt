@@ -522,7 +522,7 @@ class BioRuinRenderer(
                 skinnedHeroShader.endZombieSoldierPass()
             }
 
-            // 3E. 24-Bone Continuous High-Density GPU-Skinned Velikan (TLOU Real FBX Mocap AnimationTree!)
+            // 3E. 24-Bone Continuous High-Density GPU-Skinned Velikan (Pure 1:1 Root FBX + Native Root Motion!)
             val reloadFrac = if (world.isReloading && world.reloadDuration > 0f) {
                 (1f - world.reloadTimer / world.reloadDuration).coerceIn(0f, 1f)
             } else 0f
@@ -541,6 +541,8 @@ class BioRuinRenderer(
                     speedRatio = world.speedRatio,
                     stridePhase = world.stridePhase,
                     locoAnimTime = world.locoAnimTime,
+                    locoGait = world.locoGait,
+                    crouchMoveBlend = world.crouchMoveBlend,
                     idleTime = time,
                     crouchBlend = world.crouchBlend,
                     crouchStrafeBlend = world.crouchStrafeBlend,
@@ -558,8 +560,9 @@ class BioRuinRenderer(
                     weaponSwapProgress = world.weaponSwapProgress,
                     backpackSwayX = world.backpackSwayX,
                     backpackSwayY = world.backpackSwayY,
+                    jumpPhase = world.jumpPhase,
+                    jumpPhaseTime = world.jumpPhaseTime,
                     jumpBlend = world.jumpBlend,
-                    jumpAnimTime = world.jumpAnimTime,
                     rollBlend = world.rollBlend,
                     rollAnimTime = world.rollAnimTime,
                     landSquash = world.landSquash,
