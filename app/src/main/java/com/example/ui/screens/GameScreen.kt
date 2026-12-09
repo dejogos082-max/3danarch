@@ -291,7 +291,33 @@ fun GameScreen(viewModel: GameViewModel) {
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (hud.isCrouching) {
+                        if (hud.isRollInvuln || hud.isRolling) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = BioCyan.copy(alpha = 0.30f),
+                                border = BorderStroke(1.dp, BioCyan)
+                            ) {
+                                Text(
+                                    text = if (hud.isRollInvuln) "ESQUIVA" else "ROLANDO",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                    color = BioCyan,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        } else if (hud.isJumping) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = AmberFloodlight.copy(alpha = 0.24f),
+                                border = BorderStroke(1.dp, AmberFloodlight)
+                            ) {
+                                Text(
+                                    text = "SALTO",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                    color = AmberFloodlight,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        } else if (hud.isCrouching) {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = BioCyan.copy(alpha = 0.24f),
@@ -353,13 +379,15 @@ fun GameScreen(viewModel: GameViewModel) {
                 )
             }
 
-            // BOTTOM-RIGHT: 1st/3rd Person + Crouch + ADS + Reload + Fire + Build/Craft Action Cluster
+            // BOTTOM-RIGHT: 1st/3rd Person + Roll + Jump + Crouch + ADS + Reload + Fire + Build/Craft Cluster
             ShooterActionCluster(
                 hud = hud,
                 hapticsEnabled = settings.hapticFeedback,
                 onToggleCamera = { viewModel.toggleCameraMode() },
                 onToggleAds = { viewModel.toggleAds() },
                 onToggleCrouch = { viewModel.toggleCrouch() },
+                onJump = { viewModel.triggerJump() },
+                onRoll = { viewModel.triggerRoll() },
                 onReload = { viewModel.triggerReload() },
                 onManualFireChange = { viewModel.setManualFiring(it) },
                 onToggleBuild = { viewModel.toggleBuildMode() },

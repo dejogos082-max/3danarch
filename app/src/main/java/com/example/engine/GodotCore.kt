@@ -164,7 +164,8 @@ enum class TextureId {
     HERO_MICRO_NORMAL,
     SKY_DOME,
     BLOOD_DECAL,
-    VELIKAN_BALLISTIC_NORMAL
+    VELIKAN_BALLISTIC_NORMAL,
+    TURRET_PBR_DETAIL
 }
 
 enum class MeshId(val assetPath: String) {
@@ -370,7 +371,9 @@ class ShooterCameraRig3D {
         isAds: Boolean,
         dt: Float,
         aspect: Float,
-        springArmCollision: (startX: Float, startZ: Float, desiredX: Float, desiredZ: Float) -> Float
+        springArmCollision: (startX: Float, startZ: Float, desiredX: Float, desiredZ: Float) -> Float,
+        playerY: Float = 0f,
+        rollBlend: Float = 0f
     ) {
         // Compute smoothed angular velocity for TLOU natural weapon/head lag
         val invDt = (1f / dt.coerceAtLeast(0.004f)).coerceAtMost(140f)
@@ -416,12 +419,12 @@ class ShooterCameraRig3D {
         forwardDir.set(sinY * cosP, sinP, cosY * cosP)
         rightDir.set(-cosY, 0f, sinY)
 
-        // TLOU Third-Person intimate over-the-shoulder camera (pulls slightly lower & tighter when crouched!)
-        val tpsDist = 3.55f - adsBlend * 1.35f - crouchBlend * 0.35f
+        // TLOU Third-Person intimate over-the-shoulder camera (follows Jump arc & dips kinetically on Roll!)
+        val tpsDist = 3.55f - adsBlend * 1.35f - crouchBlend * 0.35f + rollBlend * 0.25f
         val tpsShoulder = 0.58f - adsBlend * 0.10f
-        val anchorY = 1.54f - crouchBlend * 0.44f + headBobY * 0.42f
+        val anchorY = 1.54f + playerY * 0.84f - crouchBlend * 0.44f - rollBlend * 0.36f + headBobY * 0.42f
         val desiredTpsX = playerX - forwardDir.x * tpsDist + rightDir.x * tpsShoulder
-        val desiredTpsY = (anchorY - forwardDir.y * tpsDist + 0.20f).coerceIn(0.55f, 4.4f)
+        val desiredTpsY = (anchorY - forwardDir.y * tpsDist + 0.20f).coerceIn(0.45f, 5.8f)
         val desiredTpsZ = playerZ - forwardDir.z * tpsDist + rightDir.z * tpsShoulder
 
         val hitFraction = springArmCollision(playerX, playerZ, desiredTpsX, desiredTpsZ).coerceIn(0.28f, 1f)
@@ -429,9 +432,9 @@ class ShooterCameraRig3D {
         val tpsY = anchorY + (desiredTpsY - anchorY) * hitFraction
         val tpsZ = playerZ + (desiredTpsZ - playerZ) * hitFraction
 
-        // First-Person true human eye-level camera (lowers smoothly during tactical crouch)
+        // First-Person true human eye-level camera (follows Jump arc & lowers during Crouch/Roll)
         val fpsX = playerX + rightDir.x * headBobX + forwardDir.x * 0.12f
-        val fpsY = 1.65f - crouchBlend * 0.52f + headBobY
+        val fpsY = 1.65f + playerY - crouchBlend * 0.52f - rollBlend * 0.62f + headBobY
         val fpsZ = playerZ + rightDir.z * headBobX + forwardDir.z * 0.12f
 
         eye.set(

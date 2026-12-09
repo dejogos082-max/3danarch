@@ -175,6 +175,16 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         _hudState.value = world.snapshotHud()
     }
 
+    fun triggerJump() {
+        world.triggerJump()
+        _hudState.value = world.snapshotHud()
+    }
+
+    fun triggerRoll() {
+        world.triggerRoll()
+        _hudState.value = world.snapshotHud()
+    }
+
     fun setManualFiring(firing: Boolean) {
         world.setManualFiring(firing)
     }

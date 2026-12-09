@@ -113,7 +113,7 @@ fun MainMenuScreen(viewModel: GameViewModel) {
                         border = BorderStroke(1.dp, BioEmerald.copy(alpha = 0.65f))
                     ) {
                         Text(
-                            text = "COD MW2 VELIKAN • LOCOMOÇÃO TLOU • ZOMBIE SOLDIER 3D • v${BuildConfig.VERSION_NAME}",
+                            text = "VELIKAN MOCAP • PULO & ESQUIVA • ZOMBIE FBX • TORRETA PBR • v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.labelSmall,
                             color = BioEmerald,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -403,7 +403,7 @@ fun SettingsScreen(viewModel: GameViewModel) {
                         onCheckedChange = { viewModel.toggleHaptics(it) }
                     )
                     Text(
-                        text = "Godot-Style Engine • COD MW2 Velikan (Locomoção TLOU + 56 Texturas) • Hordas Zombie Soldier 3D PBR (v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE})",
+                        text = "Godot AnimationTree • Velikan Mocap (Pulo, Esquiva & Corrida Aérea) • Zombie Soldier FBX (Idle/Walk/Run/Bite) • Torreta 3D PBR (v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.labelSmall,
                         color = BioCyan
                     )

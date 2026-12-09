@@ -1,5 +1,6 @@
 package com.example.engine
 
+import android.content.Context
 import android.opengl.Matrix
 import com.example.game.WeaponType
 import kotlin.math.PI
@@ -10,22 +11,17 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Godot-Style 24-Bone Skeleton3D + AnimationTree + Dual Analytic 2-Bone IK Solver
- * for the continuous 11,688-triangle TLOU Survivor Protagonist & Skinned FPS Arms.
+ * Godot-Style 24-Bone Skeleton3D + AnimationTree + Dual Analytic 2-Bone IK + Real FBX Mocap Player
+ * for COD MW2 Velikan (141,313 tris, 56 original textures) & Real Extracted FPS Arms.
  *
- * Highlights (zero per-frame heap allocations for 60–120 FPS):
- * - 24-Bone Hierarchy with exact bind-pose inverse palette uploaded to GPU in 1 call
- * - Orthonormal Basis Segment Alignment (zero gimbal lock, zero shoulder/elbow/knee twisting)
- * - Dual Analytic 2-Bone Leg IK + Toe-Box Bend (ToeL/ToeR stay flat during toe-off & crouch!)
- * - Dual Analytic 2-Bone Arm IK (BOTH trigger hand & support hand lock dead-on to firearm sockets!)
- * - 3-Segment Articulated Spine (SpineLower -> SpineMid -> SpineChest) + Clavicle Elevation/Protraction
- * - Living Idle (slow organic hip weight shift + subtle ambient street head scan)
- * - Dynamic Relaxed Low-Ready <-> Alert High-Ready Combat Posture (combatAlertBlend)
- * - Choreographed Animated Weapon Swap (sling to backpack / thigh holster draw in TPS & FPS!)
- * - 3-Stage Tactical Reload (drop mag -> grab vest pouch -> slap & rack charging handle)
- * - Physical Spring-Damper Backpack Sway (Bone 23) reacting to footsteps, crouch, sprint & recoil!
+ * v1.7 Upgrades:
+ * - Real aerial flight phase in Sprint (38% stance / 62% swing -> BOTH boots clear the asphalt!)
+ * - High butt-kick & athletic knee-drive recovery (up to 41cm boot clearance, zero glued-feet look!)
+ * - Real Mixamo FBX Motion-Capture clips for Jump (velikan_jump.skan) and Combat Roll (velikan_roll.skan)
+ * - Continuous 24-Bone Quaternion Pose Crossfade Smoother across ALL state transitions (zero snapping!)
  */
 class HeroSkeleton24B(
+    context: Context,
     private val heroMesh: GpuSkinnedMesh,
     private val fpsArmsMesh: GpuSkinnedMesh,
     private val meshLoader: ObjMeshLoader,
@@ -35,8 +31,19 @@ class HeroSkeleton24B(
 ) {
     // 24 bones * 16 floats = 384 floats each (zero GC per frame!)
     private val globalPoses = FloatArray(BONE_COUNT * 16)
+    private val mocapPoses = FloatArray(BONE_COUNT * 16)
+    private val smoothedPoses = FloatArray(BONE_COUNT * 16)
     private val skinPalette = FloatArray(BONE_COUNT * 16)
+    private var hasSmoothedPose = false
     private val bindPos: FloatArray = heroMesh.bindPositions // 24 * 3 floats
+
+    // Real FBX mocap clips (extracted from animação_Jump.fbx & animação_Rolando.fbx!)
+    private val clipJump = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jump.skan")
+    private val clipRoll = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_roll.skan")
+    private val mocapHips = FloatArray(3)
+    private val mocapQuats = FloatArray(BONE_COUNT * 4)
+    private val blendScratchQ = FloatArray(8)
+    private val mRollHandWeapon = FloatArray(16)
 
     // Precomputed rest-pose orthonormal frames (3x3 column-major = 9 floats per bone) for aligned IK bones
     private val bindSegmentFrames = Array(BONE_COUNT) { FloatArray(9) }
@@ -106,7 +113,9 @@ class HeroSkeleton24B(
      */
     fun drawHeroTPS(
         x: Float,
+        y: Float,
         z: Float,
+        dt: Float,
         bodyYawDeg: Float,
         aimYawOffsetDeg: Float,
         aimPitchDeg: Float,
@@ -128,6 +137,11 @@ class HeroSkeleton24B(
         backpackSwayY: Float,        // Spring-damper vertical bounce
         turnPivotPulse: Float,
         brakePlantBlend: Float,
+        jumpBlend: Float,            // 0..1 smooth crossfade into real FBX Jump mocap
+        jumpAnimTime: Float,
+        rollBlend: Float,            // 0..1 smooth crossfade into real FBX Roll mocap
+        rollAnimTime: Float,
+        landSquash: Float,           // 0..1 landing impact knee/hip compression
         hitFlash: Float,
         weapon: WeaponType,
         env: WorldEnvironment3D,
@@ -137,8 +151,8 @@ class HeroSkeleton24B(
         vpMatrix: FloatArray
     ) {
         val moveAmt = speedRatio.coerceIn(0f, 1f)
-        val strideActive = smoothstep(((moveAmt - 0.03f) / 0.14f).coerceIn(0f, 1f))
-        val sprintAmt = ((speedRatio - 0.62f) / 0.38f).coerceIn(0f, 1f) * (1f - crouchBlend * 0.85f)
+        val strideActive = smoothstep(((moveAmt - 0.025f) / 0.13f).coerceIn(0f, 1f))
+        val sprintAmt = ((speedRatio - 0.56f) / 0.44f).coerceIn(0f, 1f) * (1f - crouchBlend * 0.85f)
         val alert = maxOf(combatAlertBlend, adsBlend).coerceIn(0f, 1f)
         val idleWeight = (1f - moveAmt * 3.5f).coerceIn(0f, 1f)
 
@@ -153,29 +167,29 @@ class HeroSkeleton24B(
         val ambientHeadScanYaw = (sin(idleTime * 0.62f) * 18f + sin(idleTime * 1.41f) * 7f) *
             idleWeight * (1f - alert * 0.88f) * (1f - adsBlend)
 
-        // 2. 100% TLOU Phase-Locked Pelvis Kinematics:
-        //    - Mid-stance vault (+Y) as swinging knee drives high past support leg
-        //    - Heel-strike landing dip (-Y) + braking plant-step compression
-        //    - Lateral hip weight-shift onto support boot + pelvic counter-rotation!
+        // 2. Natural Athletic Pelvis Kinematics with Real Sprint Aerial Vault & Landing Compression:
+        //    - Dynamic flight bounce (+0.072m during sprint double-flight, +0.052m in walk)
+        //    - Crisp contact dip + landing squash + braking compression
+        //    - Expressive hip counter-rotation (+13.5 deg) & lateral support shift!
         val strideSin = sin(stridePhase)
         val strideCos = cos(stridePhase)
         val absSin = abs(strideSin)
-        val midStanceVault = absSin * (0.048f * moveAmt * (1f - crouchBlend * 0.50f))
-        val heelImpactDip = (1f - absSin) * (0.028f * moveAmt * (1f - crouchBlend * 0.35f)) +
-            brakePlantBlend * 0.056f
-        val stanceShift = -strideSin * strideActive // +1 on left mid-stance, -1 on right mid-stance
+        val aerialVault = absSin * ((0.052f + sprintAmt * 0.032f) * moveAmt * (1f - crouchBlend * 0.48f))
+        val contactDip = (1f - absSin) * (0.034f * moveAmt * (1f - crouchBlend * 0.30f)) +
+            brakePlantBlend * 0.062f + landSquash * 0.145f
+        val stanceShift = -strideSin * strideActive
 
         val pelvisDropCrouch = crouchBlend * 0.305f
         val basePelvisY = bindPos[B_PELVIS * 3 + 1]
-        val pelvisY = (basePelvisY - pelvisDropCrouch - sprintAmt * 0.036f - heelImpactDip + midStanceVault + breathY)
-            .coerceAtLeast(0.52f)
-        val pelvisX = stanceShift * 0.038f + idleHipShift
-        val pelvisZ = -crouchBlend * 0.055f - brakePlantBlend * 0.032f
+        val pelvisY = (basePelvisY - pelvisDropCrouch - sprintAmt * 0.045f - contactDip + aerialVault + breathY)
+            .coerceAtLeast(0.50f)
+        val pelvisX = stanceShift * (0.044f + sprintAmt * 0.014f) + idleHipShift
+        val pelvisZ = -crouchBlend * 0.055f - brakePlantBlend * 0.035f + sprintAmt * 0.025f
 
-        val pelvisRoll = stanceShift * 4.0f + leanRollDeg * 0.34f + idleHipRoll
-        val pelvisTwist = strideCos * (10.5f * strideActive * (1f - crouchBlend * 0.32f)) +
+        val pelvisRoll = stanceShift * (4.8f + sprintAmt * 2.2f) + leanRollDeg * 0.36f + idleHipRoll
+        val pelvisTwist = strideCos * ((11.5f + sprintAmt * 4.5f) * strideActive * (1f - crouchBlend * 0.30f)) +
             localMoveRight * (-10f * moveAmt) + brakePlantBlend * (-7.5f)
-        val pelvisPitch = crouchBlend * 9f + leanPitchDeg * 0.24f - brakePlantBlend * 4.5f
+        val pelvisPitch = crouchBlend * 9f + leanPitchDeg * 0.26f + sprintAmt * 5.5f - brakePlantBlend * 4.5f + landSquash * 10f
 
         // B0: ROOT (identity in character space; world placement handled by uModel!)
         setBoneIdentity(B_ROOT)
@@ -344,12 +358,37 @@ class HeroSkeleton24B(
         }
         solveAndApplyIkArm(isLeft = true, targetPos = pTargetL)
 
-        // 10. BAKE ALL 24 SKINNING MATRICES: Skin[i] = GlobalPose[i] * Translate(-bindPos[i])
-        bakeSkinPalette()
+        // 10. ANIMATIONTREE REAL FBX MOCAP BLENDING (JUMP & ROLL) + CONTINUOUS QUATERNION CROSSFADE!
+        val jumpW = smoothstep(jumpBlend)
+        if (jumpW > 0.005f && clipJump != null) {
+            clipJump.sample(jumpAnimTime, loop = false, outHipsDelta = mocapHips, outQuats = mocapQuats)
+            PoseBlender24B.buildGlobalPosesFromQuats(bindPos, mocapHips, mocapQuats, mocapPoses)
+            PoseBlender24B.blendMatrixPoses(globalPoses, mocapPoses, jumpW, globalPoses, blendScratchQ)
+        }
 
-        // 11. RENDER FULL 141,313-TRIANGLE COD MW2 VELIKAN WITH 56 ORIGINAL LOSSLESS TEXTURES + PBR!
+        val rollW = smoothstep(rollBlend)
+        if (rollW > 0.005f && clipRoll != null) {
+            clipRoll.sample(rollAnimTime, loop = false, outHipsDelta = mocapHips, outQuats = mocapQuats)
+            PoseBlender24B.buildGlobalPosesFromQuats(bindPos, mocapHips, mocapQuats, mocapPoses)
+            PoseBlender24B.blendMatrixPoses(globalPoses, mocapPoses, rollW, globalPoses, blendScratchQ)
+        }
+
+        // Continuous Godot-Style AnimationTree Pose Smoother: eliminates ANY snap between Idle/Walk/Sprint/Crouch/Jump/Roll!
+        if (!hasSmoothedPose) {
+            System.arraycopy(globalPoses, 0, smoothedPoses, 0, BONE_COUNT * 16)
+            hasSmoothedPose = true
+        } else {
+            val isActionActive = jumpW > 0.05f || rollW > 0.05f
+            val blendSec = if (isActionActive) 0.042f else if (moveAmt > 0.5f) 0.058f else 0.088f
+            PoseBlender24B.smoothPoseExponential(smoothedPoses, globalPoses, dt, blendSec, blendScratchQ)
+        }
+
+        // 11. BAKE ALL 24 SKINNING MATRICES FROM SMOOTHED POSE: Skin[i] = SmoothedPose[i] * Translate(-bindPos[i])
+        bakeSkinPaletteFrom(smoothedPoses)
+
+        // 12. RENDER FULL 141,313-TRIANGLE COD MW2 VELIKAN WITH 56 ORIGINAL LOSSLESS TEXTURES + PBR!
         Matrix.setIdentityM(mRootWorld, 0)
-        Matrix.translateM(mRootWorld, 0, x, 0f, z)
+        Matrix.translateM(mRootWorld, 0, x, y, z)
         Matrix.rotateM(mRootWorld, 0, bodyYawDeg, 0f, 1f, 0f)
 
         skinnedShader.drawVelikanHero(
@@ -366,8 +405,33 @@ class HeroSkeleton24B(
             hitFlash = hitFlash
         )
 
-        // 12. RENDER SOCKETED FIREARM WITH STANDARD PBR SHADER
+        // 13. RENDER SOCKETED FIREARM (follows smooth chest/hand socket cleanly during Jump & Combat Roll!)
         pbrShader.bindEnvironment(env, cameraPos, lights, lightCount)
+        if (rollW > 0.02f || jumpW > 0.02f) {
+            // Re-anchor firearm to smoothed right hand during Roll/Jump so weapon tumbles naturally with Velikan!
+            val handFollow = maxOf(rollW, jumpW * 0.65f)
+            Matrix.setIdentityM(mTmpA, 0)
+            Matrix.translateM(mTmpA, 0, 0.0f, 0.04f, 0.09f)
+            Matrix.rotateM(mTmpA, 0, -25f, 1f, 0f, 0f)
+            Matrix.multiplyMM(mRollHandWeapon, 0, smoothedPoses, B_HAND_R * 16, mTmpA, 0)
+            // Also recompute normal chest-mounted weapon from smoothed chest pose
+            Matrix.setIdentityM(mTmpA, 0)
+            Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
+            Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
+            Matrix.rotateM(mTmpA, 0, wpPitch, 1f, 0f, 0f)
+            Matrix.rotateM(mTmpA, 0, wpRoll, 0f, 0f, 1f)
+            Matrix.multiplyMM(mWeaponChar, 0, smoothedPoses, B_SPINE_CHEST * 16, mTmpA, 0)
+            for (k in 0 until 16) {
+                mWeaponChar[k] = mWeaponChar[k] + (mRollHandWeapon[k] - mWeaponChar[k]) * handFollow
+            }
+        } else {
+            Matrix.setIdentityM(mTmpA, 0)
+            Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
+            Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
+            Matrix.rotateM(mTmpA, 0, wpPitch, 1f, 0f, 0f)
+            Matrix.rotateM(mTmpA, 0, wpRoll, 0f, 0f, 1f)
+            Matrix.multiplyMM(mWeaponChar, 0, smoothedPoses, B_SPINE_CHEST * 16, mTmpA, 0)
+        }
         Matrix.multiplyMM(mWeaponWorld, 0, mRootWorld, 0, mWeaponChar, 0)
         Matrix.multiplyMM(mMvp, 0, vpMatrix, 0, mWeaponWorld, 0)
         pbrShader.drawMesh(
@@ -557,14 +621,21 @@ class HeroSkeleton24B(
         val relHipZ = bindPos[bThigh * 3 + 2] - bindPos[B_PELVIS * 3 + 2]
         transformPoint(globalPoses, B_PELVIS * 16, relHipX, relHipY, relHipZ, pHip)
 
-        // Normalize phase cleanly into [0, 2*PI)
+        // Normalize phase cleanly into [0, 1) cycle fraction
         val twoPi = 2f * PI.toFloat()
-        var p = phase % twoPi
-        if (p < 0f) p += twoPi
+        var pNorm = (phase % twoPi) / twoPi
+        if (pNorm < 0f) pNorm += 1f
 
-        // Exact half-stride amplitudes matching BioRuinWorld.updateOperatorLocomotion() 1:1!
-        val strideAmp = 0.5f * (0.56f + moveAmt * 0.36f) * (1f - crouchBlend * 0.24f) * strideActive
-        val strafeAmp = 0.5f * (0.44f + moveAmt * 0.22f) * (1f - crouchBlend * 0.20f) * strideActive
+        // DYNAMIC BIOMECHANICAL DUTY CYCLE:
+        // - Walk (sprintAmt=0): 54% stance / 46% swing (grounded natural walk, crisp 20cm clearance)
+        // - Sprint (sprintAmt=1): 38% stance / 62% swing -> REAL 24% DOUBLE-AERIAL FLIGHT PHASE!
+        //   Both feet genuinely leave the asphalt between strides — ZERO glued-to-floor feel!
+        val stanceFrac = lerp(0.54f, 0.38f, sprintAmt)
+        val swingFrac = 1f - stanceFrac
+
+        // Anatomical stride reach kept comfortably inside maxReach so knees NEVER snap/lock straight!
+        val strideAmp = (0.25f + moveAmt * 0.14f) * (1f - crouchBlend * 0.22f) * strideActive
+        val strafeAmp = (0.19f + moveAmt * 0.09f) * (1f - crouchBlend * 0.20f) * strideActive
 
         // Staggered tactical combat stance when standing/crouching idle
         val stanceW = 0.118f + crouchBlend * 0.044f + brakePlantBlend * 0.025f
@@ -577,46 +648,46 @@ class HeroSkeleton24B(
         val toeBendDeg: Float
         val swingOutX: Float
 
-        if (p < PI.toFloat()) {
-            // === SWING PHASE [0, PI): High Athletic Knee Drive & Forward Reach! ===
-            val u = (p / PI.toFloat()).coerceIn(0f, 1f)
-            // Brisk forward sweep so foot gets decisively IN FRONT of the pelvis before heel-strike!
-            val swingEase = smoothstep(u) * 0.66f + sin(u * PI.toFloat() * 0.5f) * 0.34f
+        if (pNorm < swingFrac) {
+            // === SWING + AERIAL FLIGHT PHASE [0, swingFrac): High Butt-Kick & Knee Drive! ===
+            val u = (pNorm / swingFrac).coerceIn(0f, 1f)
+
+            // Natural S-curve with fast forward knee whip in mid-swing -> reaches cleanly IN FRONT of hip!
+            val swingEase = smoothstep(u) * 0.60f + sin(u * PI.toFloat() * 0.5f) * 0.40f
             along = lerp(-1f, 1f, swingEase)
 
-            // Asymmetric high knee-drive lift (peaks early at u ~ 0.40 as knee whips forward!)
-            val liftCurve = sin(Math.pow(u.toDouble(), 0.78).toFloat() * PI.toFloat())
-            val runLift = (0.145f + sprintAmt * 0.145f) * (1f - crouchBlend * 0.28f) * strideActive
-            val pivotLift = turnPivotPulse * 0.088f * (1f - strideActive)
+            // High asymmetric heel-to-glute lift (peaks early at u ~ 0.38 -> deep 95-108° knee bend!)
+            val liftCurve = sin(Math.pow(u.toDouble(), 0.72).toFloat() * PI.toFloat())
+            val runLift = (0.195f + sprintAmt * 0.215f) * (1f - crouchBlend * 0.25f) * strideActive
+            val pivotLift = turnPivotPulse * 0.105f * (1f - strideActive)
             footLiftY = liftCurve * maxOf(runLift, pivotLift)
 
-            // Push-off plantarflexion (+28°) -> mid-swing clearance -> dorsiflexed heel-strike (-18°)
-            val swingPitch = lerp(28f, -18f, smoothstep(u)) * strideActive
-            val pivotPitch = sin(u * PI.toFloat()) * 10f * turnPivotPulse * (1f - strideActive)
+            // Explosive push-off toe point (+32°) -> relaxed mid-air tuck -> athletic forefoot/heel touchdown (-18°)
+            val swingPitch = lerp(32f, -18f, smoothstep(u)) * strideActive
+            val pivotPitch = sin(u * PI.toFloat()) * 12f * turnPivotPulse * (1f - strideActive)
             anklePitchDeg = swingPitch + pivotPitch
-            toeBendDeg = lerp(-24f, 6f, smoothstep(u)) * strideActive
+            toeBendDeg = lerp(-26f, 8f, smoothstep(u)) * strideActive
 
-            // Subtle lateral swing clearance so boots never cross/clip during strafing!
-            swingOutX = sgn * sin(u * PI.toFloat()) * abs(nr) * 0.058f * strideActive
+            // Lateral swing clearance prevents ankle crossover during strafing
+            swingOutX = sgn * sin(u * PI.toFloat()) * abs(nr) * 0.062f * strideActive
         } else {
-            // === STANCE PHASE [PI, 2*PI): Ground-Locked Zero-Slide Weight Transfer! ===
-            val u = ((p - PI.toFloat()) / PI.toFloat()).coerceIn(0f, 1f)
-            // Strictly linear backward travel (+1 -> -1) matching pelvis forward motion 1:1!
+            // === PLANTED STANCE PHASE [swingFrac, 1): Ground-Locked 0.000mm Slide Push-Off! ===
+            val u = ((pNorm - swingFrac) / stanceFrac).coerceIn(0f, 1f)
+            // Strictly linear backward sweep (+1 -> -1) matching BioRuinWorld's distance integration 1:1!
             along = 1f - 2f * u
 
-            // Smooth heel-peel push-off during final 34% of stance while Toe-Box stays flat on asphalt
-            val peelT = smoothstep(((u - 0.66f) / 0.34f).coerceIn(0f, 1f)) * strideActive
+            // Crisp early heel-peel during final 38% of stance propelling body into next aerial flight!
+            val peelT = smoothstep(((u - 0.62f) / 0.38f).coerceIn(0f, 1f)) * strideActive
             val crouchRearHeel = if (!isLeft && crouchBlend > 0.15f && strideActive < 0.15f) {
                 crouchBlend * 0.82f * (1f - strideActive)
             } else 0f
             val totalPeel = maxOf(peelT, crouchRearHeel)
 
-            footLiftY = totalPeel * 0.054f
+            footLiftY = totalPeel * (0.068f + sprintAmt * 0.026f)
 
-            // Heel-strike roll-down (0..0.18) -> dead flat asphalt stance (0.18..0.66) -> toe-off push (0.66..1.0)
             val strikeRoll = if (u < 0.18f) lerp(-17f, 0f, u / 0.18f) * strideActive else 0f
-            anklePitchDeg = strikeRoll + totalPeel * 28f
-            toeBendDeg = if (totalPeel > 0.01f) -totalPeel * 26.5f else 0f
+            anklePitchDeg = strikeRoll + totalPeel * 31f
+            toeBendDeg = if (totalPeel > 0.01f) -totalPeel * 28f else 0f
             swingOutX = 0f
         }
 
@@ -883,19 +954,19 @@ class HeroSkeleton24B(
         Matrix.multiplyMM(globalPoses, boneIdx * 16, globalPoses, parentIdx * 16, mTmpA, 0)
     }
 
-    /** Computes SkinMatrix[i] = GlobalPose[i] * Translate(-bindPos[i]) for all 24 bones in O(24) with zero GC! */
-    private fun bakeSkinPalette() {
+    /** Computes SkinMatrix[i] = Pose[i] * Translate(-bindPos[i]) for all 24 bones in O(24) with zero GC! */
+    private fun bakeSkinPalette() = bakeSkinPaletteFrom(globalPoses)
+
+    private fun bakeSkinPaletteFrom(srcPoses: FloatArray) {
         for (i in 0 until BONE_COUNT) {
             val o = i * 16
             val bx = -bindPos[i * 3]
             val by = -bindPos[i * 3 + 1]
             val bz = -bindPos[i * 3 + 2]
-            // Copy upper-left 3x3 rotation directly
-            System.arraycopy(globalPoses, o, skinPalette, o, 16)
-            // Multiply last column by Translate(-bindPos): T_new = G_rot * (-bindPos) + G_trans
-            skinPalette[o + 12] = globalPoses[o + 0] * bx + globalPoses[o + 4] * by + globalPoses[o + 8] * bz + globalPoses[o + 12]
-            skinPalette[o + 13] = globalPoses[o + 1] * bx + globalPoses[o + 5] * by + globalPoses[o + 9] * bz + globalPoses[o + 13]
-            skinPalette[o + 14] = globalPoses[o + 2] * bx + globalPoses[o + 6] * by + globalPoses[o + 10] * bz + globalPoses[o + 14]
+            System.arraycopy(srcPoses, o, skinPalette, o, 16)
+            skinPalette[o + 12] = srcPoses[o + 0] * bx + srcPoses[o + 4] * by + srcPoses[o + 8] * bz + srcPoses[o + 12]
+            skinPalette[o + 13] = srcPoses[o + 1] * bx + srcPoses[o + 5] * by + srcPoses[o + 9] * bz + srcPoses[o + 13]
+            skinPalette[o + 14] = srcPoses[o + 2] * bx + srcPoses[o + 6] * by + srcPoses[o + 10] * bz + srcPoses[o + 14]
             skinPalette[o + 15] = 1f
         }
     }

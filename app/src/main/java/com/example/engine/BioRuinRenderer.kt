@@ -104,13 +104,13 @@ class BioRuinRenderer(
         bumpStrength = 0.50f
     )
     private val matTurret = StandardMaterial3D(
-        texture = TextureId.WEAPON_GUNMETAL,
-        albedoTint = Color3(0.92f, 0.95f, 1.0f),
-        metallic = 0.78f,
-        roughness = 0.28f,
+        texture = TextureId.TURRET_PBR_DETAIL,
+        albedoTint = Color3(1.0f, 1.0f, 1.0f),
+        metallic = 0.62f,
+        roughness = 0.36f,
         emissionColor = Color3(0.18f, 0.85f, 1.0f),
-        emissionEnergy = 0.30f,
-        bumpStrength = 0.45f
+        emissionEnergy = 0.06f,
+        bumpStrength = 0.85f
     )
     private val matFloodlightDay = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
@@ -242,6 +242,7 @@ class BioRuinRenderer(
             it.preloadAll()
             it.preloadVelikanTextures(56)
             it.preloadZombieSoldierTextures()
+            it.preloadTurretTextures()
         }
         shader = PbrShaderProgram()
         shader.initRoadInstancing(meshLoader.getMesh(MeshId.GROUND_TILE))
@@ -251,8 +252,8 @@ class BioRuinRenderer(
         val heroSkinnedMesh = skinnedMeshLoader.load("models/velikan_hero_24b.skm2")
         val fpsArmsMesh = skinnedMeshLoader.load("models/velikan_fps_arms.skm2")
         val zombieSoldierMesh = skinnedMeshLoader.load("models/zombie_soldier_24b.skm2")
-        heroSkeleton = HeroSkeleton24B(heroSkinnedMesh, fpsArmsMesh, meshLoader, textures, skinnedHeroShader, shader)
-        zombieSkeleton = ZombieSkeleton24B(zombieSoldierMesh, skinnedHeroShader)
+        heroSkeleton = HeroSkeleton24B(context, heroSkinnedMesh, fpsArmsMesh, meshLoader, textures, skinnedHeroShader, shader)
+        zombieSkeleton = ZombieSkeleton24B(context, zombieSoldierMesh, skinnedHeroShader)
         animator = HumanoidAnimator(meshLoader, textures, shader)
         lastFrameNanos = System.nanoTime()
         fpsAccumNanos = 0L
@@ -352,7 +353,9 @@ class BioRuinRenderer(
             }
 
             if (world.camera.modeBlend < 0.72f) {
-                pushShadow(world.playerX, world.playerZ, 0.72f + world.crouchBlend * 0.14f, shadowAlpha)
+                val airFade = (1f - world.playerY * 0.42f).coerceIn(0.28f, 1f)
+                val airRad = (0.72f + world.crouchBlend * 0.14f + world.rollBlend * 0.22f) * (1f - world.playerY * 0.16f).coerceIn(0.72f, 1.1f)
+                pushShadow(world.playerX, world.playerZ, airRad, shadowAlpha * airFade)
             }
             for (i in 0 until world.zombies.size) {
                 val z = world.zombies[i]
@@ -406,20 +409,37 @@ class BioRuinRenderer(
                 drawSingle(crateMesh, textures.getTextureId(mat.texture), mat, res.x, bob, res.z, (time * 36f + res.id * 25f) % 360f, 0.82f, 0.82f, 0.82f, vp, 0f)
             }
 
-            // 3C. Built Base Structures
+            // 3C. Built Base Structures (with Original Turret Albedo + Normal Map + Nano Banana PBR Detail!)
             val isDark = world.currentPhase == DayPhase.NIGHT || world.currentPhase == DayPhase.DUSK
+            val turretDetailTex = textures.getTextureId(TextureId.TURRET_PBR_DETAIL)
             for (i in 0 until world.structures.size) {
                 val st = world.structures[i]
                 if (abs(st.x - camX) > 48f || abs(st.z - camZ) > 48f) continue
                 if (!frustum.isSphereVisible(st.x, 1.4f, st.z, st.type.radius + 1.8f)) continue
                 val mesh = meshLoader.getMesh(st.type.meshId)
-                val baseMat = when (st.type) {
-                    StructureType.SHELTER_BUNKER -> matShelter
-                    StructureType.PLASMA_TURRET -> matTurret
-                    StructureType.SOLAR_FLOODLIGHT -> if (isDark) matFloodlightNight else matFloodlightDay
-                    StructureType.BARRICADE_WALL -> matFortress
+                if (st.type == StructureType.PLASMA_TURRET) {
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(modelMatrix, 0, st.x, 0f, st.z)
+                    Matrix.rotateM(modelMatrix, 0, st.rotationY, 0f, 1f, 0f)
+                    Matrix.multiplyMM(mvpMatrix, 0, vp, 0, modelMatrix, 0)
+                    shader.drawMeshWithNormalAndDetail(
+                        mesh = mesh,
+                        albedoTex = textures.turretAlbedoTexId,
+                        normalTex = textures.turretNormalTexId,
+                        detailTex = turretDetailTex,
+                        material = matTurret,
+                        modelMatrix = modelMatrix,
+                        mvpMatrix = mvpMatrix,
+                        hitFlashOverride = st.hitFlash
+                    )
+                } else {
+                    val baseMat = when (st.type) {
+                        StructureType.SHELTER_BUNKER -> matShelter
+                        StructureType.SOLAR_FLOODLIGHT -> if (isDark) matFloodlightNight else matFloodlightDay
+                        else -> matFortress
+                    }
+                    drawSingle(mesh, textures.getTextureId(baseMat.texture), baseMat, st.x, 0f, st.z, st.rotationY, 1f, 1f, 1f, vp, st.hitFlash)
                 }
-                drawSingle(mesh, textures.getTextureId(baseMat.texture), baseMat, st.x, 0f, st.z, st.rotationY, 1f, 1f, 1f, vp, st.hitFlash)
             }
 
             // 3D. Giant Armored Brute Bosses (Standard PBR) + 24-Bone Auto-Rigged Zombie Soldiers (Walkers & Runners!)
@@ -472,6 +492,9 @@ class BioRuinRenderer(
                         facingDeg = z.facingY,
                         animPhase = z.animPhase,
                         isRunner = z.kind.isRunner,
+                        idleBlend = z.idleBlend,
+                        biteBlend = z.biteBlend,
+                        biteAnimTime = z.biteAnimTime,
                         scale = if (z.kind.isRunner) 0.96f else 1.02f,
                         hitFlinch = z.hitFlinch,
                         hitZone = z.hitZone,
@@ -484,7 +507,7 @@ class BioRuinRenderer(
                 skinnedHeroShader.endZombieSoldierPass()
             }
 
-            // 3E. 24-Bone Continuous High-Density GPU-Skinned TLOU Survivor (1 Draw Call + Tangent-Space PBR!)
+            // 3E. 24-Bone Continuous High-Density GPU-Skinned Velikan (AnimationTree Crossfade + Jump/Roll Mocap!)
             val reloadFrac = if (world.isReloading && world.reloadDuration > 0f) {
                 (1f - world.reloadTimer / world.reloadDuration).coerceIn(0f, 1f)
             } else 0f
@@ -492,7 +515,9 @@ class BioRuinRenderer(
             if (world.camera.modeBlend < 0.72f) {
                 heroSkeleton.drawHeroTPS(
                     x = world.playerX,
+                    y = world.playerY,
                     z = world.playerZ,
+                    dt = dt,
                     bodyYawDeg = world.bodyYawDeg,
                     aimYawOffsetDeg = world.aimYawOffsetDeg,
                     aimPitchDeg = world.camera.pitchDeg,
@@ -502,6 +527,11 @@ class BioRuinRenderer(
                     stridePhase = world.stridePhase,
                     idleTime = time,
                     crouchBlend = world.crouchBlend,
+                    jumpBlend = world.jumpBlend,
+                    jumpAnimTime = world.jumpAnimTime,
+                    rollBlend = world.rollBlend,
+                    rollAnimTime = world.rollAnimTime,
+                    landSquash = world.landSquash,
                     leanPitchDeg = world.leanPitchDeg,
                     leanRollDeg = world.leanRollDeg,
                     breathTension = world.breathTension,

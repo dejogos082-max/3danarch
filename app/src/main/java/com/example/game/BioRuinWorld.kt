@@ -64,7 +64,10 @@ class BioRuinWorld {
         var isDying: Boolean = false,
         var deathProgress: Float = 0f,
         var deathLingerTimer: Float = 0f,
-        var deathStyle: Int = 0
+        var deathStyle: Int = 0,
+        var idleBlend: Float = 0f,
+        var biteBlend: Float = 0f,
+        var biteAnimTime: Float = 0f
     )
 
     class StructureNode(
@@ -125,8 +128,10 @@ class BioRuinWorld {
 
     // Human Tactical Operator state & TLOU Skeleton3D AnimationTree parameters
     var playerX = 0f
+    var playerY = 0f
     var playerZ = 0f
     var playerVx = 0f
+    var playerVy = 0f
     var playerVz = 0f
     private var prevVx = 0f
     private var prevVz = 0f
@@ -139,6 +144,24 @@ class BioRuinWorld {
     var isCrouching = false
         private set
     var crouchBlend = 0f
+
+    // Real Mocap Jump & Tactical Dodge Roll (with brief i-frames + stamina cost!)
+    var isJumping = false
+        private set
+    var jumpAnimTime = 0f
+    var jumpBlend = 0f
+    var landSquash = 0f
+    var isRolling = false
+        private set
+    var rollAnimTime = 0f
+    var rollBlend = 0f
+    var rollInvulnTimer = 0f
+    var rollCooldown = 0f
+    private var rollDirX = 0f
+    private var rollDirZ = 1f
+    private val rollDuration = 0.78f
+    private val rollStaminaCost = 24f
+
     var leanPitchDeg = 0f
     var leanRollDeg = 0f
     var breathTension = 0f
@@ -158,6 +181,7 @@ class BioRuinWorld {
 
     // Framerate-independent Critically Damped Spring-Damper Solvers (60–120 FPS identical physics!)
     private val crouchSpring = SpringDamper(0f)
+    private val jumpBlendSpring = SpringDamper(0f)
     private val leanPitchSpring = SpringDamper(0f)
     private val leanRollSpring = SpringDamper(0f)
     private val breathTensionSpring = SpringDamper(0f)
@@ -314,8 +338,10 @@ class BioRuinWorld {
 
     fun resetNewRun() = synchronized(lock) {
         playerX = 0f
+        playerY = 0f
         playerZ = 0f
         playerVx = 0f
+        playerVy = 0f
         playerVz = 0f
         prevVx = 0f
         prevVz = 0f
@@ -330,6 +356,15 @@ class BioRuinWorld {
         localMoveRight = 0f
         isCrouching = false
         crouchBlend = 0f
+        isJumping = false
+        jumpAnimTime = 0f
+        jumpBlend = 0f
+        landSquash = 0f
+        isRolling = false
+        rollAnimTime = 0f
+        rollBlend = 0f
+        rollInvulnTimer = 0f
+        rollCooldown = 0f
         leanPitchDeg = 0f
         leanRollDeg = 0f
         breathTension = 0f
@@ -341,6 +376,7 @@ class BioRuinWorld {
         pendingWeapon = null
         turnPivotPulse = 0f
         crouchSpring.reset(0f)
+        jumpBlendSpring.reset(0f)
         leanPitchSpring.reset(0f)
         leanRollSpring.reset(0f)
         breathTensionSpring.reset(0f)
@@ -473,6 +509,18 @@ class BioRuinWorld {
         stridePhase = 0f
         brakePlantBlend = 0f
         brakePlantSpring.reset(0f)
+        playerY = 0f
+        playerVy = 0f
+        isJumping = false
+        jumpAnimTime = 0f
+        jumpBlend = 0f
+        jumpBlendSpring.reset(0f)
+        landSquash = 0f
+        isRolling = false
+        rollAnimTime = 0f
+        rollBlend = 0f
+        rollInvulnTimer = 0f
+        rollCooldown = 0f
 
         savedStructures.forEach { e ->
             val stType = runCatching { StructureType.valueOf(e.type) }.getOrNull() ?: return@forEach
@@ -515,9 +563,56 @@ class BioRuinWorld {
     }
 
     fun toggleCrouch() = synchronized(lock) {
+        if (isRolling || isJumping) return
         isCrouching = !isCrouching
         // Physical impulse to survivor backpack when dropping into or rising from tactical crouch!
         backpackSpringY.impulse(if (isCrouching) -3.4f else 2.8f)
+    }
+
+    /** Triggers real FBX Jump mocap + vertical ballistic arc (Godot AnimationTree Jump state). */
+    fun triggerJump() = synchronized(lock) {
+        if (isPaused || isGameOver || isRolling || isJumping || playerY > 0.03f) return
+        isCrouching = false
+        isJumping = true
+        jumpAnimTime = 0f
+        playerVy = 5.45f
+        backpackSpringY.impulse(3.2f)
+        spawnFootstepSplash(playerX, playerZ, 0.85f, 0f)
+    }
+
+    /** Triggers real FBX Combat Roll mocap with directional dodge impulse, stamina cost, and brief i-frames! */
+    fun triggerRoll() = synchronized(lock) {
+        if (isPaused || isGameOver || isRolling || isJumping || playerY > 0.03f) return
+        if (rollCooldown > 0f || stamina < rollStaminaCost) return
+
+        stamina = max(0f, stamina - rollStaminaCost)
+        isAds = false
+        isCrouching = false
+        if (isReloading) {
+            isReloading = false
+            reloadTimer = 0f
+        }
+
+        // Lock roll vector to current joystick direction (or body forward if neutral)
+        camera.joystickToWorldXZ(joyX, joyY, joyWorldVec)
+        val mag = hypot(joyWorldVec.x, joyWorldVec.z)
+        if (mag > 0.14f) {
+            rollDirX = joyWorldVec.x / mag
+            rollDirZ = joyWorldVec.z / mag
+        } else {
+            val rad = Math.toRadians(bodyYawDeg.toDouble())
+            rollDirX = sin(rad).toFloat()
+            rollDirZ = cos(rad).toFloat()
+        }
+
+        isRolling = true
+        rollAnimTime = 0f
+        rollBlend = 0.12f
+        rollInvulnTimer = 0.56f
+        rollCooldown = 0.92f
+        backpackSpringY.impulse(-4.0f)
+        camera.addShake(0.10f)
+        spawnFootstepSplash(playerX, playerZ, 1.0f, 0f)
     }
 
     fun setManualFiring(firing: Boolean) = synchronized(lock) {
@@ -667,7 +762,7 @@ class BioRuinWorld {
         }
 
         if (isPaused || isGameOver) {
-            camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction)
+            camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction, playerY, rollBlend)
             return
         }
 
@@ -692,7 +787,7 @@ class BioRuinWorld {
         updateBloodDecals(dt)
 
         // Update FPS/TPS Camera3D BEFORE crosshair RayCast3D so aiming is frame-accurate!
-        camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction)
+        camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction, playerY, rollBlend)
 
         updateCrosshairRayCastAndAutoFire()
         if (buildModeActive) updateBuildPreview()
@@ -743,19 +838,23 @@ class BioRuinWorld {
     }
 
     private fun updateOperatorLocomotion(dt: Float) {
+        if (rollCooldown > 0f) rollCooldown = max(0f, rollCooldown - dt)
+        if (rollInvulnTimer > 0f) rollInvulnTimer = max(0f, rollInvulnTimer - dt)
+        if (landSquash > 0.005f) landSquash *= exp((-9.5f * dt).toDouble()).toFloat() else landSquash = 0f
+
         camera.joystickToWorldXZ(joyX, joyY, joyWorldVec)
         val wx = joyWorldVec.x
         val wz = joyWorldVec.z
         val inputMag = hypot(wx, wz).coerceAtMost(1f)
 
         // Smooth critically damped crouch posture transition
-        crouchBlend = crouchSpring.step(if (isCrouching) 1f else 0f, 0.14f, dt)
+        crouchBlend = crouchSpring.step(if (isCrouching && !isJumping && !isRolling) 1f else 0f, 0.14f, dt)
 
-        // Sprinting is only allowed when standing (not crouched & not ADS)
-        val wantsSprint = inputMag > 0.85f && !isAds && !isCrouching && stamina > 6f
-        if (wantsSprint) {
+        // Sprinting is only allowed when standing (not crouched, not ADS, not rolling)
+        val wantsSprint = inputMag > 0.85f && !isAds && !isCrouching && !isRolling && stamina > 6f
+        if (wantsSprint && !isJumping) {
             stamina = max(0f, stamina - dt * 18f)
-        } else {
+        } else if (!isRolling) {
             stamina = min(100f, stamina + dt * (if (isCrouching) 26f else 22f))
         }
 
@@ -767,13 +866,58 @@ class BioRuinWorld {
         val dirX = if (inputMag > 0.04f) wx / inputMag else 0f
         val dirZ = if (inputMag > 0.04f) wz / inputMag else 0f
 
-        // Frame-rate independent weighty acceleration & braking (authentic TLOU momentum!)
-        val accelRate = if (inputMag > 0.04f) 10.5f else 13.5f
-        val accelAlpha = 1f - exp((-accelRate * dt).toDouble()).toFloat()
+        // === VERTICAL JUMP PHYSICS (Matched to real velikan_jump.skan 0.89s arc!) ===
+        if (isJumping || playerY > 0f) {
+            jumpAnimTime += dt
+            playerVy -= 15.5f * dt
+            playerY += playerVy * dt
+            if (playerY <= 0f) {
+                playerY = 0f
+                playerVy = 0f
+                isJumping = false
+                landSquash = 1.0f
+                backpackSpringY.impulse(-2.8f)
+                camera.addShake(0.11f)
+                spawnFootstepSplash(playerX, playerZ, 1.0f, 0f)
+            }
+        }
+        jumpBlend = jumpBlendSpring.step(
+            target = if (isJumping) 1f else 0f,
+            smoothTime = if (isJumping) 0.055f else 0.11f,
+            dt = dt
+        ).coerceIn(0f, 1f)
+
+        // === TACTICAL COMBAT ROLL DODGE PHYSICS (Matched to velikan_roll.skan 0.79s!) ===
         prevVx = playerVx
         prevVz = playerVz
-        playerVx += (dirX * targetSpeed - playerVx) * accelAlpha
-        playerVz += (dirZ * targetSpeed - playerVz) * accelAlpha
+        if (isRolling) {
+            rollAnimTime += dt
+            val frac = (rollAnimTime / rollDuration).coerceIn(0f, 1f)
+            rollBlend = when {
+                frac < 0.14f -> (frac / 0.14f).coerceIn(0f, 1f)
+                frac > 0.78f -> ((1f - frac) / 0.22f).coerceIn(0f, 1f)
+                else -> 1f
+            }
+            val burstSpeed = (6.85f + reloadLevel * 0.25f) * (0.42f + 0.58f * sin(frac * PI.toFloat()))
+            playerVx = rollDirX * burstSpeed
+            playerVz = rollDirZ * burstSpeed
+            val rollTargetYaw = Math.toDegrees(atan2(rollDirX.toDouble(), rollDirZ.toDouble())).toFloat()
+            bodyYawDeg = lerpAngleDeg(bodyYawDeg, rollTargetYaw, 1f - exp((-16f * dt).toDouble()).toFloat())
+            if (rollAnimTime >= rollDuration) {
+                isRolling = false
+                rollAnimTime = 0f
+                rollBlend = 0f
+                spawnFootstepSplash(playerX, playerZ, 0.75f, 0f)
+            }
+        } else {
+            rollBlend = max(0f, rollBlend - dt * 8f)
+            // Frame-rate independent weighty acceleration & braking (reduced steering mid-air!)
+            val airControl = if (isJumping) 0.35f else 1.0f
+            val accelRate = (if (inputMag > 0.04f) 10.5f else 13.5f) * airControl
+            val accelAlpha = 1f - exp((-accelRate * dt).toDouble()).toFloat()
+            playerVx += (dirX * targetSpeed - playerVx) * accelAlpha
+            playerVz += (dirZ * targetSpeed - playerVz) * accelAlpha
+        }
 
         val actualSpeed = hypot(playerVx, playerVz)
         speedRatio = (actualSpeed / sprintSpeed).coerceIn(0f, 1f)
@@ -804,8 +948,8 @@ class BioRuinWorld {
         leanPitchDeg = leanPitchSpring.step(targetLeanPitch, 0.14f, dt)
         leanRollDeg = leanRollSpring.step(targetLeanRoll, 0.13f, dt)
 
-        // Braking Plant-Step: when joystick releases from motion, Velikan braces lead boot & compresses hips!
-        val isBraking = inputMag < 0.08f && (actualSpeed > 0.45f || accelFwd < -3.0f)
+        // Braking Plant-Step: when joystick releases from grounded motion, Velikan braces lead boot!
+        val isBraking = !isJumping && !isRolling && inputMag < 0.08f && (actualSpeed > 0.45f || accelFwd < -3.0f)
         brakePlantBlend = brakePlantSpring.step(
             target = if (isBraking) 1f else 0f,
             smoothTime = if (isBraking) 0.075f else 0.17f,
@@ -817,24 +961,26 @@ class BioRuinWorld {
         if (yawDiff > 180f) yawDiff -= 360f
         if (yawDiff < -180f) yawDiff += 360f
 
-        if (actualSpeed > 0.25f || isAds) {
-            val alignAlpha = 1f - exp((-12f * dt).toDouble()).toFloat()
-            bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, alignAlpha)
-            turnPivotPulse *= exp((-10f * dt).toDouble()).toFloat()
-        } else if (abs(yawDiff) > 36f) {
-            // Turn-in-place foot pivot!
-            val pivotAlpha = 1f - exp((-8.5f * dt).toDouble()).toFloat()
-            bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, pivotAlpha)
-            turnPivotPulse = min(1f, turnPivotPulse + dt * 5.5f)
-        } else {
-            turnPivotPulse *= exp((-8f * dt).toDouble()).toFloat()
+        if (!isRolling) {
+            if (actualSpeed > 0.25f || isAds) {
+                val alignAlpha = 1f - exp((-12f * dt).toDouble()).toFloat()
+                bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, alignAlpha)
+                turnPivotPulse *= exp((-10f * dt).toDouble()).toFloat()
+            } else if (abs(yawDiff) > 36f) {
+                // Turn-in-place foot pivot!
+                val pivotAlpha = 1f - exp((-8.5f * dt).toDouble()).toFloat()
+                bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, pivotAlpha)
+                turnPivotPulse = min(1f, turnPivotPulse + dt * 5.5f)
+            } else {
+                turnPivotPulse *= exp((-8f * dt).toDouble()).toFloat()
+            }
         }
 
         // Recompute upper-body aim offset relative to lower body
         var postDiff = (camera.yawDeg - bodyYawDeg) % 360f
         if (postDiff > 180f) postDiff -= 360f
         if (postDiff < -180f) postDiff += 360f
-        aimYawOffsetDeg = postDiff
+        aimYawOffsetDeg = if (isRolling) 0f else postDiff
 
         // Move player root with obstacle collision resolution BEFORE distance-matching stride phase!
         val prevPlayerX = playerX
@@ -845,24 +991,27 @@ class BioRuinWorld {
         playerX = resolved.first
         playerZ = resolved.second
 
-        // 100% TLOU Distance-Matched Athletic Stride:
-        // Exact 1:1 coupling between real world distance traveled (after collisions!) and boot stance sweep ->
-        // ZERO foot sliding, ZERO lagging feet behind pelvis, athletic high knee-drive & crisp heel strikes!
+        // 100% TLOU Distance-Matched Stride WITH Real Sprint Aerial Flight Phase:
+        // Matches HeroSkeleton24B's dynamic stanceFrac (0.54 walk -> 0.38 sprint) so planted boot has ZERO ground slip
+        // while airborne sprint feet push off cleanly instead of looking glued to the asphalt!
         val movedDist = hypot(playerX - prevPlayerX, playerZ - prevPlayerZ)
         val dirMag = hypot(localMoveFwd, localMoveRight).coerceAtLeast(0.001f)
         val nf = localMoveFwd / dirMag
         val nr = localMoveRight / dirMag
-        val fwdHalfLen = (0.56f + speedRatio * 0.36f) * (1f - crouchBlend * 0.24f)
-        val strafeHalfLen = (0.44f + speedRatio * 0.22f) * (1f - crouchBlend * 0.20f)
-        val effectiveHalfLen = hypot(nf * fwdHalfLen, nr * strafeHalfLen).coerceAtLeast(0.40f)
+        val sprintAmt = ((speedRatio - 0.56f) / 0.44f).coerceIn(0f, 1f) * (1f - crouchBlend * 0.85f)
+        val stanceFrac = 0.54f + (0.38f - 0.54f) * sprintAmt
+        val fwdFullCycle = (2f * (0.25f + speedRatio * 0.14f) * (1f - crouchBlend * 0.22f)) / stanceFrac
+        val strafeFullCycle = (2f * (0.19f + speedRatio * 0.09f) * (1f - crouchBlend * 0.20f)) / stanceFrac
+        val effectiveFullCycle = hypot(nf * fwdFullCycle, nr * strafeFullCycle).coerceAtLeast(0.76f)
 
+        val grounded = !isJumping && !isRolling && playerY <= 0.02f
         val prevHalfStep = kotlin.math.floor(stridePhase / PI.toFloat()).toInt()
-        if (movedDist > 0.0012f) {
-            stridePhase += (movedDist / effectiveHalfLen) * PI.toFloat()
+        if (grounded && movedDist > 0.0012f) {
+            stridePhase += (movedDist / effectiveFullCycle) * (2f * PI.toFloat())
             val bobAmp = (1f - camera.adsBlend * 0.72f) * (1f - crouchBlend * 0.38f)
             headBobX = -sin(stridePhase) * 0.032f * speedRatio * bobAmp
             headBobY = abs(sin(stridePhase)) * 0.056f * speedRatio * bobAmp
-        } else if (turnPivotPulse > 0.06f) {
+        } else if (grounded && turnPivotPulse > 0.06f) {
             stridePhase += dt * 7.8f * turnPivotPulse
             val bobDecay = exp((-9f * dt).toDouble()).toFloat()
             headBobX *= bobDecay
@@ -875,11 +1024,11 @@ class BioRuinWorld {
 
         // Exact heel-strike detection (every PI radians -> Left boot at odd multiples, Right boot at even multiples!)
         val newHalfStep = kotlin.math.floor(stridePhase / PI.toFloat()).toInt()
-        if (newHalfStep != prevHalfStep && (movedDist > 0.0012f || turnPivotPulse > 0.16f)) {
+        if (grounded && newHalfStep != prevHalfStep && (movedDist > 0.0012f || turnPivotPulse > 0.16f)) {
             val isLeftStrike = (newHalfStep and 1) != 0
             val sideSgn = if (isLeftStrike) 1f else -1f
-            val fwdReach = if (movedDist > 0.0012f) 0.30f * nf else 0.06f
-            val sideOffset = sideSgn * 0.118f - (if (movedDist > 0.0012f) 0.20f * nr else 0f)
+            val fwdReach = if (movedDist > 0.0012f) 0.28f * nf else 0.06f
+            val sideOffset = sideSgn * 0.118f - (if (movedDist > 0.0012f) 0.19f * nr else 0f)
             val strikeX = playerX + bFwdX * fwdReach - bRgtX * sideOffset
             val strikeZ = playerZ + bFwdZ * fwdReach - bRgtZ * sideOffset
             backpackSpringY.impulse(-0.62f - speedRatio * 1.15f)
@@ -964,7 +1113,7 @@ class BioRuinWorld {
         }
 
         val shouldFire = isManualFiring || (autoFireEnabled && lockedZombie != null && !buildModeActive)
-        if (!shouldFire || isReloading || weaponSwapProgress > 0.001f || fireCooldown > 0f) return
+        if (!shouldFire || isReloading || isRolling || weaponSwapProgress > 0.001f || fireCooldown > 0f) return
 
         val curMag = magAmmo[activeWeapon] ?: 0
         if (curMag <= 0) {
@@ -1666,7 +1815,7 @@ class BioRuinWorld {
                     val dx = target.x - st.x
                     val dz = target.z - st.z
                     val aimDeg = Math.toDegrees(atan2(dx.toDouble(), dz.toDouble())).toFloat()
-                    st.rotationY = lerpAngleDeg(st.rotationY, aimDeg, (dt * 11f).coerceIn(0f, 1f))
+                    st.rotationY = lerpAngleDeg(st.rotationY, aimDeg, 1f - exp((-11f * dt).toDouble()).toFloat())
                     if (st.fireCooldown <= 0f) {
                         val inv = 1f / bestDist.coerceAtLeast(0.01f)
                         val dmg = 24f * (1f + turretLevel * 0.25f)
@@ -1674,9 +1823,11 @@ class BioRuinWorld {
                         target.hitFlash = 1f
                         target.hitFlinch = 0.72f
                         target.hitZone = 0
+                        val muzzleX = st.x + dx * inv * 1.15f
+                        val muzzleZ = st.z + dz * inv * 1.15f
                         tracers.add(
                             TracerNode(
-                                x = st.x + dx * inv * 1.1f, y = 1.32f, z = st.z + dz * inv * 1.1f,
+                                x = muzzleX, y = 1.24f, z = muzzleZ,
                                 vx = dx * inv * 60f, vy = 0f, vz = dz * inv * 60f,
                                 yawDeg = aimDeg, pitchDeg = 0f,
                                 fromTurret = true,
@@ -1684,6 +1835,7 @@ class BioRuinWorld {
                                 gravity = 0f
                             )
                         )
+                        spawnBurst(muzzleX, 1.24f, muzzleZ, Color3(0.32f, 0.90f, 1.0f), 3)
                         spawnArterialBloodSpray(
                             hitX = target.x, hitY = 1.15f, hitZ = target.z,
                             dirX = dx * inv, dirY = 0f, dirZ = dz * inv,
@@ -1694,6 +1846,9 @@ class BioRuinWorld {
                         }
                         st.fireCooldown = max(0.30f, 0.68f / (1f + turretLevel * 0.22f))
                     }
+                } else {
+                    // Slow autonomous radar sentry sweep when perimeter is clear
+                    st.rotationY = (st.rotationY + dt * 22f) % 360f
                 }
             }
         }
@@ -1830,29 +1985,45 @@ class BioRuinWorld {
                 1f - exp((-9f * dt).toDouble()).toFloat()
             )
             val stopDist = if (targetStruct != null) targetStruct.type.radius + z.kind.radius else PLAYER_RADIUS + z.kind.radius + 0.15f
+            val animBlendAlpha = 1f - exp((-7.5f * dt).toDouble()).toFloat()
 
             if (dist > stopDist) {
+                val prevZx = z.x
+                val prevZz = z.z
                 val nx = z.x + dirX * spd * dt
                 val nz = z.z + dirZ * spd * dt
                 val resolved = resolveObstacleCollision(nx, nz, z.kind.radius, collideWalls = true)
                 z.x = resolved.first
                 z.z = resolved.second
-            } else if (z.attackCooldown <= 0f) {
-                if (targetStruct != null) {
-                    targetStruct.hp -= z.kind.damage
-                    targetStruct.hitFlash = 1f
-                    z.attackCooldown = 1.05f
-                } else {
-                    playerHp -= z.kind.damage * armorMitigation
-                    playerHitFlash = 1f
-                    damageVignette = 1f
-                    camera.addShake(0.36f)
-                    z.attackCooldown = 0.95f
-                    if (playerHp <= 0f) {
-                        playerHp = 0f
-                        isGameOver = true
-                        onGameOverSignal.emit(snapshotHud())
-                        return
+                val zMoved = hypot(z.x - prevZx, z.z - prevZz)
+                val isStuckOrFarIdle = zMoved < 0.004f
+                z.idleBlend += ((if (isStuckOrFarIdle) 1f else 0f) - z.idleBlend) * animBlendAlpha
+                z.biteBlend += (0f - z.biteBlend) * animBlendAlpha
+            } else {
+                // Close melee range -> smooth blend into real Zombie Bite mocap animation!
+                z.idleBlend += (0f - z.idleBlend) * animBlendAlpha
+                z.biteBlend += (1f - z.biteBlend) * animBlendAlpha
+                z.biteAnimTime += dt * 1.45f
+                if (z.attackCooldown <= 0f) {
+                    if (targetStruct != null) {
+                        targetStruct.hp -= z.kind.damage
+                        targetStruct.hitFlash = 1f
+                        z.attackCooldown = 1.05f
+                    } else if (rollInvulnTimer > 0f) {
+                        // Tactical Dodge Roll i-frames! Zombie lunges & misses cleanly!
+                        z.attackCooldown = 0.72f
+                    } else {
+                        playerHp -= z.kind.damage * armorMitigation
+                        playerHitFlash = 1f
+                        damageVignette = 1f
+                        camera.addShake(0.36f)
+                        z.attackCooldown = 0.95f
+                        if (playerHp <= 0f) {
+                            playerHp = 0f
+                            isGameOver = true
+                            onGameOverSignal.emit(snapshotHud())
+                            return
+                        }
                     }
                 }
             }
@@ -2219,6 +2390,10 @@ class BioRuinWorld {
             maxHp = playerMaxHp,
             stamina = stamina,
             isCrouching = isCrouching,
+            isJumping = isJumping,
+            isRolling = isRolling,
+            isRollInvuln = rollInvulnTimer > 0f,
+            canRoll = !isRolling && !isJumping && playerY <= 0.03f && rollCooldown <= 0f && stamina >= rollStaminaCost,
             combatAlertBlend = combatAlertBlend,
             isSwappingWeapon = weaponSwapProgress > 0.001f,
             currentFps = liveFps,

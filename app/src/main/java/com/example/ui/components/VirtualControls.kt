@@ -33,8 +33,10 @@ import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.Icon
@@ -332,6 +334,8 @@ fun ShooterActionCluster(
     onToggleCamera: () -> Unit,
     onToggleAds: () -> Unit,
     onToggleCrouch: () -> Unit,
+    onJump: () -> Unit,
+    onRoll: () -> Unit,
     onReload: () -> Unit,
     onManualFireChange: (Boolean) -> Unit,
     onToggleBuild: () -> Unit,
@@ -343,10 +347,10 @@ fun ShooterActionCluster(
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.End,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Top utility strip: 1st/3rd Person toggle + Craft + Build
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Row 1 — Utility strip: 1st/3rd Person toggle + Craft + Build
+        Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = if (hud.cameraMode == CameraMode.FIRST_PERSON) BioCyan.copy(alpha = 0.28f) else ObsidianBg.copy(alpha = 0.80f),
@@ -379,7 +383,7 @@ fun ShooterActionCluster(
                 icon = Icons.Filled.Build,
                 accent = BioCyan,
                 isActive = false,
-                sizeDp = 50,
+                sizeDp = 48,
                 testTag = "craft_button",
                 onClick = onOpenCraft
             )
@@ -388,29 +392,65 @@ fun ShooterActionCluster(
                 icon = Icons.Filled.Construction,
                 accent = AmberFloodlight,
                 isActive = hud.buildModeActive,
-                sizeDp = 50,
+                sizeDp = 48,
                 testTag = "build_mode_button",
                 onClick = onToggleBuild
             )
         }
 
-        // Combat row: Tactical Crouch + Reload + ADS Aim + Hold-to-Fire Trigger
+        // Row 2 — Mobility & Dodge strip: Tactical Roll (i-frames) + Jump + Crouch
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Bottom
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            val rollAccent = when {
+                hud.isRollInvuln || hud.isRolling -> BioCyan
+                hud.canRoll -> BioCyan
+                else -> ConcreteSlate
+            }
+            TacticalRoundButton(
+                label = if (hud.isRolling) "ESQUIV." else "ROLAR",
+                icon = Icons.Filled.Sync,
+                accent = rollAccent,
+                isActive = hud.isRolling || hud.isRollInvuln,
+                sizeDp = 50,
+                testTag = "roll_button",
+                onClick = {
+                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onRoll()
+                }
+            )
+            TacticalRoundButton(
+                label = "PULAR",
+                icon = Icons.Filled.KeyboardDoubleArrowUp,
+                accent = AmberFloodlight,
+                isActive = hud.isJumping,
+                sizeDp = 50,
+                testTag = "jump_button",
+                onClick = {
+                    if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onJump()
+                }
+            )
             TacticalRoundButton(
                 label = if (hud.isCrouching) "EM PÉ" else "AGACH.",
                 icon = Icons.Filled.KeyboardDoubleArrowDown,
                 accent = BioEmerald,
                 isActive = hud.isCrouching,
-                sizeDp = 52,
+                sizeDp = 50,
                 testTag = "crouch_button",
                 onClick = {
                     if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onToggleCrouch()
                 }
             )
+        }
+
+        // Row 3 — Core Combat strip: Reload + ADS Aim + Hold-to-Fire Trigger
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
             TacticalRoundButton(
                 label = if (hud.isReloading) "..." else "RECAR.",
                 icon = Icons.Filled.Refresh,

@@ -290,6 +290,10 @@ data class GameHudState(
     val maxHp: Float = 120f,
     val stamina: Float = 100f,
     val isCrouching: Boolean = false,
+    val isJumping: Boolean = false,
+    val isRolling: Boolean = false,
+    val isRollInvuln: Boolean = false,
+    val canRoll: Boolean = true,
     val combatAlertBlend: Float = 0f,
     val isSwappingWeapon: Boolean = false,
     val currentFps: Int = 60,
@@ -350,6 +354,9 @@ data class GameHudState(
     }
 
     fun tacticalPostureLabelPt(): String = when {
+        isRollInvuln -> "ESQUIVA TÁTICA (INVULNERÁVEL)"
+        isRolling -> "ROLANDO (ESQUIVA)"
+        isJumping -> "SALTO TÁTICO (NO AR)"
         isAds || isTargetLocked -> "COMBATE (MIRA ATIVA)"
         isCrouching -> "FURTIVA (AGACHADO)"
         combatAlertBlend > 0.55f -> "ALERTA (HORDA PRÓXIMA)"

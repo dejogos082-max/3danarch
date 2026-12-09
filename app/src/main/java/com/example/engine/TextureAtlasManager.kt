@@ -14,11 +14,14 @@ class TextureAtlasManager(private val context: Context) {
     private val textures = IntArray(TextureId.entries.size)
     private var velikanTextures = IntArray(0)
     private val zombieSoldierTextures = IntArray(3)
+    private val turretTextures = IntArray(2)
     private var maxAniso = 1f
 
     val zombieAlbedoTexId: Int get() = zombieSoldierTextures[0]
     val zombieNormalTexId: Int get() = zombieSoldierTextures[1]
     val zombieMetalRoughTexId: Int get() = zombieSoldierTextures[2]
+    val turretAlbedoTexId: Int get() = turretTextures[0]
+    val turretNormalTexId: Int get() = turretTextures[1]
 
     fun preloadAll() {
         val extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
@@ -52,6 +55,10 @@ class TextureAtlasManager(private val context: Context) {
         loadTexture(
             id = TextureId.VELIKAN_BALLISTIC_NORMAL,
             resId = R.drawable.img_velikan_ballistic_normal_1796803737436
+        )
+        loadTexture(
+            id = TextureId.TURRET_PBR_DETAIL,
+            resId = R.drawable.img_turret_pbr_detail_1796815502231
         )
     }
 
@@ -142,6 +149,39 @@ class TextureAtlasManager(private val context: Context) {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
     }
 
+    /**
+     * Loads the 2 original lossless PNG maps extracted from torreta.glb:
+     *   [0] torreta/albedo.png (BaseColor)
+     *   [1] torreta/normal.png (Tangent-Space Normal Map)
+     */
+    fun preloadTurretTextures() {
+        val paths = arrayOf("torreta/albedo.png", "torreta/normal.png")
+        GLES30.glGenTextures(2, turretTextures, 0)
+        val opts = BitmapFactory.Options().apply { inScaled = false }
+        for (i in 0 until 2) {
+            val texId = turretTextures[i]
+            val bitmap = try {
+                context.assets.open(paths[i]).use { BitmapFactory.decodeStream(it, null, opts) }
+            } catch (_: Exception) {
+                null
+            }
+            if (bitmap != null) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+                if (maxAniso > 1.01f) {
+                    GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
+                }
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+                bitmap.recycle()
+            }
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
     fun getVelikanTextureId(index: Int): Int {
         if (velikanTextures.isEmpty()) return textures[TextureId.OPERATOR_TACTICAL.ordinal]
         return velikanTextures[index.coerceIn(0, velikanTextures.lastIndex)]
@@ -206,6 +246,8 @@ class TextureAtlasManager(private val context: Context) {
         }
         GLES30.glDeleteTextures(zombieSoldierTextures.size, zombieSoldierTextures, 0)
         zombieSoldierTextures.fill(0)
+        GLES30.glDeleteTextures(turretTextures.size, turretTextures, 0)
+        turretTextures.fill(0)
     }
 
     companion object {

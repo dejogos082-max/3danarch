@@ -39,6 +39,9 @@ class PbrShaderProgram {
     private val uBumpStrength: Int
     private val uWetFactor: Int
     private val uDetailScale: Int
+    private val uNormalMap: Int
+    private val uDetailMap: Int
+    private val uUseNormalDetail: Int
     private val uSunDir: Int
     private val uSunColor: Int
     private val uSunEnergy: Int
@@ -127,6 +130,9 @@ class PbrShaderProgram {
         uBumpStrength = GLES30.glGetUniformLocation(programId, "uBumpStrength")
         uWetFactor = GLES30.glGetUniformLocation(programId, "uWetFactor")
         uDetailScale = GLES30.glGetUniformLocation(programId, "uDetailScale")
+        uNormalMap = GLES30.glGetUniformLocation(programId, "uNormalMap")
+        uDetailMap = GLES30.glGetUniformLocation(programId, "uDetailMap")
+        uUseNormalDetail = GLES30.glGetUniformLocation(programId, "uUseNormalDetail")
         uSunDir = GLES30.glGetUniformLocation(programId, "uSunDir")
         uSunColor = GLES30.glGetUniformLocation(programId, "uSunColor")
         uSunEnergy = GLES30.glGetUniformLocation(programId, "uSunEnergy")
@@ -168,9 +174,13 @@ class PbrShaderProgram {
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uFresnelStrength"), 0f)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uAlpha"), 1f)
         GLES30.glUniform1i(rAlbedoMap, 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uUseNormalDetail"), 0f)
 
         GLES30.glUseProgram(programId)
         GLES30.glUniform1i(uAlbedoMap, 0)
+        GLES30.glUniform1i(uNormalMap, 1)
+        GLES30.glUniform1i(uDetailMap, 2)
+        GLES30.glUniform1f(uUseNormalDetail, 0f)
 
         uShadowVP = GLES30.glGetUniformLocation(shadowProgramId, "uVP")
         uPartVP = GLES30.glGetUniformLocation(particleProgramId, "uVP")
@@ -415,6 +425,30 @@ class PbrShaderProgram {
     }
 
     /**
+     * Draws a static mesh with full original Albedo + Tangent-Space Normal Map + Nano Banana PBR Detail Map
+     * (used for the 12,891-triangle military turret from torreta.glb).
+     */
+    fun drawMeshWithNormalAndDetail(
+        mesh: GpuMesh,
+        albedoTex: Int,
+        normalTex: Int,
+        detailTex: Int,
+        material: StandardMaterial3D,
+        modelMatrix: FloatArray,
+        mvpMatrix: FloatArray,
+        hitFlashOverride: Float = 0f
+    ) {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, normalTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, detailTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1f(uUseNormalDetail, 1f)
+        drawMesh(mesh, albedoTex, material, modelMatrix, mvpMatrix, hitFlashOverride)
+        GLES30.glUniform1f(uUseNormalDetail, 0f)
+    }
+
+    /**
      * Draws a VAO-backed static mesh with aggressive GPU state caching and zero-GC hitFlash override.
      */
     fun drawMesh(
@@ -573,6 +607,9 @@ class PbrShaderProgram {
             in vec2 vUv;
 
             uniform sampler2D uAlbedoMap;
+            uniform sampler2D uNormalMap;
+            uniform sampler2D uDetailMap;
+            uniform mediump float uUseNormalDetail;
             uniform vec3 uCameraPos;
             uniform mediump vec3 uAlbedoTint;
             uniform mediump float uMetallic;
@@ -653,10 +690,34 @@ class PbrShaderProgram {
                 // Fast algebraic sRGB -> Linear (baseRgb^2 preserves crisp PBR contrast at 3x lower ALU cost)
                 mediump vec3 albedo = (baseRgb * baseRgb) * uAlbedoTint;
 
-                // Crisp micro-bump normal derivation from screen-space luminance derivatives
+                // Crisp normal mapping (real glTF tangent-space Normal Map + Nano Banana PBR detail OR luminance micro-bump)
                 float luma = dot(baseRgb, vec3(0.299, 0.587, 0.114));
                 vec3 N = normalize(vWorldNormal);
-                if (uBumpStrength > 0.01) {
+                mediump float roughness = uRoughness;
+                mediump float metallic = uMetallic;
+
+                if (uUseNormalDetail > 0.5) {
+                    vec3 dp1 = dFdx(vWorldPos);
+                    vec3 dp2 = dFdy(vWorldPos);
+                    vec2 duv1 = dFdx(vUv);
+                    vec2 duv2 = dFdy(vUv);
+                    vec3 dp2perp = cross(dp2, N);
+                    vec3 dp1perp = cross(N, dp1);
+                    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+                    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+                    float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-6);
+                    mat3 tbn = mat3(T * invmax, B * invmax, N);
+                    vec3 mapN = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
+                    mapN.xy *= 1.12;
+                    N = normalize(tbn * normalize(mapN));
+
+                    // Nano Banana brushed riveted armor detail modulation (micro-roughness & metallic wear!)
+                    mediump vec3 detRgb = texture(uDetailMap, vUv * 3.5).rgb;
+                    mediump float detLuma = dot(detRgb, vec3(0.299, 0.587, 0.114));
+                    albedo *= mix(0.86, 1.16, detLuma);
+                    roughness = clamp(uRoughness + (0.48 - detLuma) * 0.28, 0.16, 0.88);
+                    metallic = clamp(uMetallic + (detLuma - 0.42) * 0.22, 0.25, 0.96);
+                } else if (uBumpStrength > 0.01) {
                     vec3 bumpGrad = dFdx(vWorldPos) * dFdx(luma) + dFdy(vWorldPos) * dFdy(luma);
                     float gradSq = dot(bumpGrad, bumpGrad);
                     if (gradSq > 0.0000001) {
@@ -665,8 +726,6 @@ class PbrShaderProgram {
                 }
 
                 // Wet urban rain puddles on dark asphalt zones
-                mediump float roughness = uRoughness;
-                mediump float metallic = uMetallic;
                 if (uWetFactor > 0.01) {
                     float puddleNoise = sin(vWorldPos.x * 0.27) * cos(vWorldPos.z * 0.31) * 0.5 + 0.5;
                     mediump float puddleMask = smoothstep(0.32, 0.14, luma) * smoothstep(0.35, 0.72, puddleNoise) * uWetFactor;
