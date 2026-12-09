@@ -10,8 +10,8 @@ if not gradle_file.is_file():
 
 text = gradle_file.read_text(encoding="utf-8")
 
-code_re = re.compile(r"(?m)^(\\s*versionCode\\s*=\\s*)(\\d+)(\\s*(?://.*)?$)")
-name_re = re.compile(r'(?m)^(\\s*versionName\\s*=\\s*)"([^"]+)"(\\s*(?://.*)?$)')
+code_re = re.compile(r"(?m)^(\s*versionCode\s*=\s*)(\d+)(\s*(?://.*)?$)")
+name_re = re.compile(r'(?m)^(\s*versionName\s*=\s*)"([^"]+)"(\s*(?://.*)?$)')
 
 code_match = code_re.search(text)
 name_match = name_re.search(text)
