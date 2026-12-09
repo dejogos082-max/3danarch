@@ -41,6 +41,10 @@ class SkinnedHeroShader {
     private val vPointLightCount: Int
     private val vPointLightPosRange: Int
     private val vPointLightColorEnergy: Int
+    private val vFlashPos: Int
+    private val vFlashDir: Int
+    private val vFlashIntensity: Int
+    private val vWetness: Int
 
     // Zombie Soldier 3-Map PBR Horde uniform handles
     private val zModel: Int
@@ -63,9 +67,16 @@ class SkinnedHeroShader {
     private val zPointLightCount: Int
     private val zPointLightPosRange: Int
     private val zPointLightColorEnergy: Int
+    private val zFlashPos: Int
+    private val zFlashDir: Int
+    private val zFlashIntensity: Int
+    private val zWetness: Int
 
     private val lightPosRange = FloatArray(MAX_POINT_LIGHTS * 4)
     private val lightColorEnergy = FloatArray(MAX_POINT_LIGHTS * 4)
+    private var flashPosX = 0f; private var flashPosY = 1.5f; private var flashPosZ = 0f
+    private var flashDirX = 0f; private var flashDirY = 0f; private var flashDirZ = 1f
+    private var flashIntensity = 0f
 
     init {
         velikanProgramId = buildProgram(SKINNED_VERTEX_SHADER, VELIKAN_FRAGMENT_SHADER)
@@ -91,6 +102,10 @@ class SkinnedHeroShader {
         vPointLightCount = GLES30.glGetUniformLocation(velikanProgramId, "uPointLightCount")
         vPointLightPosRange = GLES30.glGetUniformLocation(velikanProgramId, "uPointLightPosRange")
         vPointLightColorEnergy = GLES30.glGetUniformLocation(velikanProgramId, "uPointLightColorEnergy")
+        vFlashPos = GLES30.glGetUniformLocation(velikanProgramId, "uFlashPos")
+        vFlashDir = GLES30.glGetUniformLocation(velikanProgramId, "uFlashDir")
+        vFlashIntensity = GLES30.glGetUniformLocation(velikanProgramId, "uFlashIntensity")
+        vWetness = GLES30.glGetUniformLocation(velikanProgramId, "uWetness")
 
         GLES30.glUseProgram(velikanProgramId)
         GLES30.glUniform1i(vAlbedoTex, 0)
@@ -118,11 +133,21 @@ class SkinnedHeroShader {
         zPointLightCount = GLES30.glGetUniformLocation(zombieProgramId, "uPointLightCount")
         zPointLightPosRange = GLES30.glGetUniformLocation(zombieProgramId, "uPointLightPosRange")
         zPointLightColorEnergy = GLES30.glGetUniformLocation(zombieProgramId, "uPointLightColorEnergy")
+        zFlashPos = GLES30.glGetUniformLocation(zombieProgramId, "uFlashPos")
+        zFlashDir = GLES30.glGetUniformLocation(zombieProgramId, "uFlashDir")
+        zFlashIntensity = GLES30.glGetUniformLocation(zombieProgramId, "uFlashIntensity")
+        zWetness = GLES30.glGetUniformLocation(zombieProgramId, "uWetness")
 
         GLES30.glUseProgram(zombieProgramId)
         GLES30.glUniform1i(zAlbedoTex, 0)
         GLES30.glUniform1i(zNormalMap, 1)
         GLES30.glUniform1i(zMetalRoughTex, 2)
+    }
+
+    fun setFlashlight(px: Float, py: Float, pz: Float, dx: Float, dy: Float, dz: Float, intensity: Float) {
+        flashPosX = px; flashPosY = py; flashPosZ = pz
+        flashDirX = dx; flashDirY = dy; flashDirZ = dz
+        flashIntensity = intensity
     }
 
     /**
@@ -158,6 +183,10 @@ class SkinnedHeroShader {
         GLES30.glUniform3f(vFogColor, env.fogColor.r, env.fogColor.g, env.fogColor.b)
         GLES30.glUniform1f(vFogDensity, env.fogDensity)
         GLES30.glUniform1f(vExposure, env.exposure)
+        GLES30.glUniform3f(vFlashPos, flashPosX, flashPosY, flashPosZ)
+        GLES30.glUniform3f(vFlashDir, flashDirX, flashDirY, flashDirZ)
+        GLES30.glUniform1f(vFlashIntensity, flashIntensity * 0.45f)
+        GLES30.glUniform1f(vWetness, env.wetness)
 
         uploadLights(lights, lightCount, vPointLightCount, vPointLightPosRange, vPointLightColorEnergy)
 
@@ -219,6 +248,10 @@ class SkinnedHeroShader {
         GLES30.glUniform3f(zFogColor, env.fogColor.r, env.fogColor.g, env.fogColor.b)
         GLES30.glUniform1f(zFogDensity, env.fogDensity)
         GLES30.glUniform1f(zExposure, env.exposure)
+        GLES30.glUniform3f(zFlashPos, flashPosX, flashPosY, flashPosZ)
+        GLES30.glUniform3f(zFlashDir, flashDirX, flashDirY, flashDirZ)
+        GLES30.glUniform1f(zFlashIntensity, flashIntensity)
+        GLES30.glUniform1f(zWetness, env.wetness)
 
         uploadLights(lights, lightCount, zPointLightCount, zPointLightPosRange, zPointLightColorEnergy)
 
@@ -391,6 +424,10 @@ class SkinnedHeroShader {
             uniform mediump vec3 uFogColor;
             uniform mediump float uFogDensity;
             uniform mediump float uExposure;
+            uniform vec3 uFlashPos;
+            uniform vec3 uFlashDir;
+            uniform mediump float uFlashIntensity;
+            uniform mediump float uWetness;
 
             uniform int uPointLightCount;
             uniform vec4 uPointLightPosRange[8];
@@ -452,8 +489,10 @@ class SkinnedHeroShader {
                 mediump vec3 albedo = pow(max(baseRgb, vec3(0.002)), vec3(2.1)) * 1.12;
                 mediump float luma = dot(baseRgb, vec3(0.299, 0.587, 0.114));
 
+                // Subtle rain dampness on upward-facing shoulders, helmet & armor plates!
+                mediump float rainMask = smoothstep(0.15, 0.85, N.y) * uWetness * 0.45;
                 mediump float metallic = clamp(uMetallic + smoothstep(0.42, 0.85, luma) * 0.22 * uMetallic, 0.02, 0.92);
-                mediump float roughness = clamp(uRoughness + (0.38 - luma) * 0.16, 0.16, 0.92);
+                mediump float roughness = clamp(uRoughness + (0.38 - luma) * 0.16 - rainMask * 0.24, 0.14, 0.90);
 
                 vec3 toCam = uCameraPos - vWorldPos;
                 float distToCam = length(toCam);
@@ -466,10 +505,17 @@ class SkinnedHeroShader {
                 float rPlus = roughness + 1.0;
                 float kGeom = (rPlus * rPlus) * 0.125;
 
+                vec3 sunL = normalize(uSunDir);
                 mediump vec3 Lo = evaluatePbrLight(
-                    N, V, NdotV, normalize(uSunDir), uSunColor * uSunEnergy,
+                    N, V, NdotV, sunL, uSunColor * uSunEnergy,
                     albedo, metallic, a2, kGeom, F0
                 );
+
+                // Rain-dampened ballistic clearcoat highlight on helmet & shoulder plates
+                if (rainMask > 0.02) {
+                    vec3 Hc = normalize(V + sunL);
+                    Lo += uSunColor * pow(max(dot(N, Hc), 0.0), 64.0) * rainMask * uSunEnergy * 0.42;
+                }
 
                 for (int i = 0; i < 8; i++) {
                     if (i >= uPointLightCount) break;
@@ -494,11 +540,11 @@ class SkinnedHeroShader {
                 mediump vec3 ambient = mix(uGroundAmbient, uSkyAmbient, hemi) * albedo * 1.38;
                 vec3 R = reflect(-V, N);
                 mediump float skyRefl = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-                ambient += (uSkyAmbient * 1.25 + uSunColor * 0.22) * mix(0.08, 0.72, (1.0 - roughness)) * skyRefl * F0;
+                ambient += (uSkyAmbient * 1.28 + uSunColor * 0.24) * mix(0.08, 0.78, (1.0 - roughness)) * skyRefl * F0;
 
                 mediump float graz = clamp(1.0 - NdotV, 0.0, 1.0);
                 mediump float rimFresnel = graz * graz * graz;
-                ambient += (uSkyAmbient * 0.85 + uSunColor * 0.28) * rimFresnel * (0.14 + uFabricSheen * 0.95) * (albedo + vec3(0.06));
+                ambient += (uSkyAmbient * 0.90 + uSunColor * 0.30) * rimFresnel * (0.16 + uFabricSheen * 0.95 + rainMask * 0.35) * (albedo + vec3(0.06));
 
                 mediump vec3 emission = (uHitFlash > 0.02)
                     ? vec3(1.0, 0.24, 0.16) * (uHitFlash * 0.78)
@@ -507,13 +553,15 @@ class SkinnedHeroShader {
                 mediump vec3 color = ambient + Lo + emission;
 
                 if (uFogDensity > 0.0001) {
-                    float fogDist = max(distToCam - 12.0, 0.0) * uFogDensity;
-                    mediump float fogFactor = 1.0 - exp(-fogDist * fogDist * 1.15 - fogDist * 0.45);
-                    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 0.84));
+                    float heightFactor = mix(1.0, 1.35, exp(-max(vWorldPos.y, 0.0) * 0.24));
+                    float fogDist = max(distToCam - 10.0, 0.0) * uFogDensity * heightFactor;
+                    mediump float fogFactor = 1.0 - exp(-fogDist * fogDist * 1.15 - fogDist * 0.42);
+                    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 0.86));
                 }
 
                 color = acesToneMap(color * uExposure);
-                color = sqrt(color);
+                color = mix(color, color * vec3(0.96, 0.99, 1.02), 0.22);
+                color = sqrt(clamp(color, 0.0, 1.0));
 
                 fragColor = vec4(color, 1.0);
             }
@@ -548,6 +596,10 @@ class SkinnedHeroShader {
             uniform mediump vec3 uFogColor;
             uniform mediump float uFogDensity;
             uniform mediump float uExposure;
+            uniform vec3 uFlashPos;
+            uniform vec3 uFlashDir;
+            uniform mediump float uFlashIntensity;
+            uniform mediump float uWetness;
 
             uniform int uPointLightCount;
             uniform vec4 uPointLightPosRange[8];
@@ -595,7 +647,6 @@ class SkinnedHeroShader {
             }
 
             void main() {
-                // 100% Original Lossless Zombie Soldier Albedo + Normal Map + MetallicRoughness (glTF G=Rough, B=Metal)
                 mediump vec3 baseRgb = texture(uAlbedoTex, vUv).rgb;
                 mediump vec3 mrSample = texture(uMetalRoughTex, vUv).rgb;
 
@@ -608,7 +659,8 @@ class SkinnedHeroShader {
                 vec3 N = normalize(TBN * normalize(mapN));
 
                 mediump vec3 albedo = pow(max(baseRgb, vec3(0.002)), vec3(2.1)) * uTintColor * 1.15;
-                mediump float roughness = clamp(mrSample.g, 0.18, 0.94);
+                mediump float rainMask = smoothstep(0.15, 0.85, N.y) * uWetness * 0.42;
+                mediump float roughness = clamp(mrSample.g - rainMask * 0.22, 0.16, 0.92);
                 mediump float metallic = clamp(mrSample.b, 0.02, 0.92);
 
                 vec3 toCam = uCameraPos - vWorldPos;
@@ -626,6 +678,24 @@ class SkinnedHeroShader {
                     N, V, NdotV, normalize(uSunDir), uSunColor * uSunEnergy,
                     albedo, metallic, a2, kGeom, F0
                 );
+
+                // Dynamic TLOU Tactical Flashlight Beam illuminating Zombies looming out of the fog!
+                if (uFlashIntensity > 0.02) {
+                    vec3 toFlash = uFlashPos - vWorldPos;
+                    float fDistSq = dot(toFlash, toFlash);
+                    if (fDistSq < 729.0) {
+                        float fDist = sqrt(fDistSq);
+                        vec3 fL = toFlash / max(fDist, 0.001);
+                        float coneCos = dot(-fL, normalize(uFlashDir));
+                        float spot = smoothstep(0.75, 0.94, coneCos);
+                        if (spot > 0.002) {
+                            float fAtten = clamp(1.0 - (fDist / 27.0), 0.0, 1.0);
+                            fAtten *= fAtten;
+                            mediump vec3 flashRad = vec3(1.0, 0.95, 0.84) * (uFlashIntensity * 3.8 * spot * fAtten);
+                            Lo += evaluatePbrLight(N, V, NdotV, fL, flashRad, albedo, metallic, a2, kGeom, F0);
+                        }
+                    }
+                }
 
                 for (int i = 0; i < 8; i++) {
                     if (i >= uPointLightCount) break;
@@ -650,7 +720,7 @@ class SkinnedHeroShader {
                 mediump vec3 ambient = mix(uGroundAmbient, uSkyAmbient, hemi) * albedo * 1.32;
                 vec3 R = reflect(-V, N);
                 mediump float skyRefl = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-                ambient += uSkyAmbient * mix(0.06, 0.58, (1.0 - roughness)) * skyRefl * F0;
+                ambient += uSkyAmbient * mix(0.06, 0.62, (1.0 - roughness)) * skyRefl * F0;
 
                 mediump vec3 emission = (uHitFlash > 0.02)
                     ? vec3(1.0, 0.22, 0.14) * (uHitFlash * 0.82)
@@ -659,13 +729,15 @@ class SkinnedHeroShader {
                 mediump vec3 color = ambient + Lo + emission;
 
                 if (uFogDensity > 0.0001) {
-                    float fogDist = max(distToCam - 12.0, 0.0) * uFogDensity;
-                    mediump float fogFactor = 1.0 - exp(-fogDist * fogDist * 1.15 - fogDist * 0.45);
-                    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 0.84));
+                    float heightFactor = mix(1.0, 1.35, exp(-max(vWorldPos.y, 0.0) * 0.24));
+                    float fogDist = max(distToCam - 10.0, 0.0) * uFogDensity * heightFactor;
+                    mediump float fogFactor = 1.0 - exp(-fogDist * fogDist * 1.15 - fogDist * 0.42);
+                    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 0.86));
                 }
 
                 color = acesToneMap(color * uExposure);
-                color = sqrt(color);
+                color = mix(color, color * vec3(0.96, 0.99, 1.02), 0.22);
+                color = sqrt(clamp(color, 0.0, 1.0));
 
                 fragColor = vec4(color, 1.0);
             }

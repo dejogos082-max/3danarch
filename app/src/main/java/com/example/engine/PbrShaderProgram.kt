@@ -41,7 +41,13 @@ class PbrShaderProgram {
     private val uDetailScale: Int
     private val uNormalMap: Int
     private val uDetailMap: Int
+    private val uEnvMap: Int
     private val uUseNormalDetail: Int
+    private val uUseRoadNormal: Int
+    private val uHasEnvMap: Int
+    private val uFlashPos: Int
+    private val uFlashDir: Int
+    private val uFlashIntensity: Int
     private val uSunDir: Int
     private val uSunColor: Int
     private val uSunEnergy: Int
@@ -58,6 +64,13 @@ class PbrShaderProgram {
     private val rVP: Int
     private val rCameraPos: Int
     private val rAlbedoMap: Int
+    private val rNormalMap: Int
+    private val rEnvMap: Int
+    private val rUseRoadNormal: Int
+    private val rHasEnvMap: Int
+    private val rFlashPos: Int
+    private val rFlashDir: Int
+    private val rFlashIntensity: Int
     private val rAlbedoTint: Int
     private val rMetallic: Int
     private val rRoughness: Int
@@ -75,6 +88,12 @@ class PbrShaderProgram {
     private val rPointLightCount: Int
     private val rPointLightPosRange: Int
     private val rPointLightColorEnergy: Int
+
+    // Cached dynamic TLOU flashlight & reflection sky handle (zero GC per frame!)
+    private var flashPosX = 0f; private var flashPosY = 1.5f; private var flashPosZ = 0f
+    private var flashDirX = 0f; private var flashDirY = 0f; private var flashDirZ = 1f
+    private var flashIntensity = 0f
+    private var envSkyTexId = 0
 
     // Instanced Contact Shadow uniforms & VAO/VBOs
     private val uShadowVP: Int
@@ -132,7 +151,13 @@ class PbrShaderProgram {
         uDetailScale = GLES30.glGetUniformLocation(programId, "uDetailScale")
         uNormalMap = GLES30.glGetUniformLocation(programId, "uNormalMap")
         uDetailMap = GLES30.glGetUniformLocation(programId, "uDetailMap")
+        uEnvMap = GLES30.glGetUniformLocation(programId, "uEnvMap")
         uUseNormalDetail = GLES30.glGetUniformLocation(programId, "uUseNormalDetail")
+        uUseRoadNormal = GLES30.glGetUniformLocation(programId, "uUseRoadNormal")
+        uHasEnvMap = GLES30.glGetUniformLocation(programId, "uHasEnvMap")
+        uFlashPos = GLES30.glGetUniformLocation(programId, "uFlashPos")
+        uFlashDir = GLES30.glGetUniformLocation(programId, "uFlashDir")
+        uFlashIntensity = GLES30.glGetUniformLocation(programId, "uFlashIntensity")
         uSunDir = GLES30.glGetUniformLocation(programId, "uSunDir")
         uSunColor = GLES30.glGetUniformLocation(programId, "uSunColor")
         uSunEnergy = GLES30.glGetUniformLocation(programId, "uSunEnergy")
@@ -148,6 +173,13 @@ class PbrShaderProgram {
         rVP = GLES30.glGetUniformLocation(roadInstancedProgramId, "uVP")
         rCameraPos = GLES30.glGetUniformLocation(roadInstancedProgramId, "uCameraPos")
         rAlbedoMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uAlbedoMap")
+        rNormalMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uNormalMap")
+        rEnvMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uEnvMap")
+        rUseRoadNormal = GLES30.glGetUniformLocation(roadInstancedProgramId, "uUseRoadNormal")
+        rHasEnvMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uHasEnvMap")
+        rFlashPos = GLES30.glGetUniformLocation(roadInstancedProgramId, "uFlashPos")
+        rFlashDir = GLES30.glGetUniformLocation(roadInstancedProgramId, "uFlashDir")
+        rFlashIntensity = GLES30.glGetUniformLocation(roadInstancedProgramId, "uFlashIntensity")
         rAlbedoTint = GLES30.glGetUniformLocation(roadInstancedProgramId, "uAlbedoTint")
         rMetallic = GLES30.glGetUniformLocation(roadInstancedProgramId, "uMetallic")
         rRoughness = GLES30.glGetUniformLocation(roadInstancedProgramId, "uRoughness")
@@ -174,13 +206,20 @@ class PbrShaderProgram {
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uFresnelStrength"), 0f)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uAlpha"), 1f)
         GLES30.glUniform1i(rAlbedoMap, 0)
+        GLES30.glUniform1i(rNormalMap, 1)
+        GLES30.glUniform1i(rEnvMap, 3)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uUseNormalDetail"), 0f)
+        GLES30.glUniform1f(rUseRoadNormal, 0f)
+        GLES30.glUniform1f(rHasEnvMap, 0f)
 
         GLES30.glUseProgram(programId)
         GLES30.glUniform1i(uAlbedoMap, 0)
         GLES30.glUniform1i(uNormalMap, 1)
         GLES30.glUniform1i(uDetailMap, 2)
+        GLES30.glUniform1i(uEnvMap, 3)
         GLES30.glUniform1f(uUseNormalDetail, 0f)
+        GLES30.glUniform1f(uUseRoadNormal, 0f)
+        GLES30.glUniform1f(uHasEnvMap, 0f)
 
         uShadowVP = GLES30.glGetUniformLocation(shadowProgramId, "uVP")
         uPartVP = GLES30.glGetUniformLocation(particleProgramId, "uVP")
@@ -298,6 +337,18 @@ class PbrShaderProgram {
         return count
     }
 
+    /** Updates the dynamic TLOU shoulder-mounted Tactical Flashlight SpotLight3D for this frame. */
+    fun setFlashlight(px: Float, py: Float, pz: Float, dx: Float, dy: Float, dz: Float, intensity: Float) {
+        flashPosX = px; flashPosY = py; flashPosZ = pz
+        flashDirX = dx; flashDirY = dy; flashDirZ = dz
+        flashIntensity = intensity
+    }
+
+    /** Sets the equirectangular TLOU sky texture used for real planar wet-asphalt & metallic reflections. */
+    fun setEnvSkyTexture(texId: Int) {
+        envSkyTexId = texId
+    }
+
     /** Renders ALL frustum-visible HD wet urban asphalt tiles in ONE GPU instanced draw call! */
     fun drawInstancedRoad(
         groundMesh: GpuMesh,
@@ -309,7 +360,8 @@ class PbrShaderProgram {
         lightCount: Int,
         vpMatrix: FloatArray,
         tileOffsetsXZ: FloatArray,
-        instanceCount: Int
+        instanceCount: Int,
+        roadNormalTex: Int = 0
     ) {
         if (instanceCount <= 0 || roadInstancedVao == 0) return
         val clamped = instanceCount.coerceAtMost(MAX_ROAD_INSTANCES)
@@ -325,6 +377,9 @@ class PbrShaderProgram {
         GLES30.glUniform3f(rFogColor, env.fogColor.r, env.fogColor.g, env.fogColor.b)
         GLES30.glUniform1f(rFogDensity, env.fogDensity)
         GLES30.glUniform1f(rExposure, env.exposure)
+        GLES30.glUniform3f(rFlashPos, flashPosX, flashPosY, flashPosZ)
+        GLES30.glUniform3f(rFlashDir, flashDirX, flashDirY, flashDirZ)
+        GLES30.glUniform1f(rFlashIntensity, flashIntensity)
 
         val count = packLights(lights, lightCount)
         GLES30.glUniform1i(rPointLightCount, count)
@@ -337,9 +392,19 @@ class PbrShaderProgram {
         GLES30.glUniform1f(rMetallic, mat.metallic)
         GLES30.glUniform1f(rRoughness, mat.roughness)
         GLES30.glUniform1f(rBumpStrength, mat.bumpStrength)
-        GLES30.glUniform1f(rWetFactor, mat.wetFactor)
+        GLES30.glUniform1f(rWetFactor, mat.wetFactor * env.wetness)
         GLES30.glUniform1f(rDetailScale, mat.detailScale)
 
+        GLES30.glUniform1f(rUseRoadNormal, if (roadNormalTex != 0) 1f else 0f)
+        if (roadNormalTex != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, roadNormalTex)
+        }
+        GLES30.glUniform1f(rHasEnvMap, if (envSkyTexId != 0) 1f else 0f)
+        if (envSkyTexId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, envSkyTexId)
+        }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, roadTex)
         boundTexture = roadTex
@@ -412,6 +477,16 @@ class PbrShaderProgram {
         GLES30.glUniform3f(uFogColor, env.fogColor.r, env.fogColor.g, env.fogColor.b)
         GLES30.glUniform1f(uFogDensity, env.fogDensity)
         GLES30.glUniform1f(uExposure, env.exposure)
+        GLES30.glUniform3f(uFlashPos, flashPosX, flashPosY, flashPosZ)
+        GLES30.glUniform3f(uFlashDir, flashDirX, flashDirY, flashDirZ)
+        GLES30.glUniform1f(uFlashIntensity, flashIntensity)
+        GLES30.glUniform1f(uUseRoadNormal, 0f)
+        GLES30.glUniform1f(uHasEnvMap, if (envSkyTexId != 0) 1f else 0f)
+        if (envSkyTexId != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, envSkyTexId)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        }
 
         val count = packLights(lights, lightCount)
         GLES30.glUniform1i(uPointLightCount, count)
@@ -596,9 +671,10 @@ class PbrShaderProgram {
             }
         """
 
-        // Optimized Fast-Math GLSL ES 3.0 PBR Fragment Shader:
-        // Retains 100% of visual features (Dual-freq HD road, micro-bump, wet puddles, GGX, 8 OmniLight3D, Fog, ACES)
-        // while replacing transcendental pow() calls with algebraic equivalents for 60-120 FPS mobile GPU throughput.
+        // Cinematic The Last of Us OpenGL ES 3.0 PBR Fragment Shader:
+        // Features: True Tangent-Space Cracked Wet Asphalt Normal Map, Real Equirectangular Sky Reflections
+        // in Rainwater Puddles, Wet Clearcoat Specular Lobe, Dynamic Tactical Flashlight SpotLight3D,
+        // 8 Dynamic OmniLight3Ds, Height-Attenuated Volumetric TLOU Mist, and Filmic ACES Tone Mapping!
         private const val PBR_FRAGMENT_SHADER = """#version 300 es
             precision highp float;
 
@@ -609,7 +685,10 @@ class PbrShaderProgram {
             uniform sampler2D uAlbedoMap;
             uniform sampler2D uNormalMap;
             uniform sampler2D uDetailMap;
+            uniform sampler2D uEnvMap;
             uniform mediump float uUseNormalDetail;
+            uniform mediump float uUseRoadNormal;
+            uniform mediump float uHasEnvMap;
             uniform vec3 uCameraPos;
             uniform mediump vec3 uAlbedoTint;
             uniform mediump float uMetallic;
@@ -622,6 +701,10 @@ class PbrShaderProgram {
             uniform mediump float uBumpStrength;
             uniform mediump float uWetFactor;
             uniform mediump float uDetailScale;
+
+            uniform vec3 uFlashPos;
+            uniform vec3 uFlashDir;
+            uniform mediump float uFlashIntensity;
 
             uniform mediump vec3 uSunDir;
             uniform mediump vec3 uSunColor;
@@ -639,6 +722,7 @@ class PbrShaderProgram {
             out mediump vec4 fragColor;
 
             const float INV_PI = 0.31830989;
+            const float TWO_PI = 6.2831853;
 
             float distributionGGX(float NdotH, float a2) {
                 float denom = (NdotH * NdotH * (a2 - 1.0) + 1.0);
@@ -673,6 +757,14 @@ class PbrShaderProgram {
                 return (kD * albedo * INV_PI + specular) * radiance * NdotL;
             }
 
+            mediump vec3 sampleEnvSkyReflection(vec3 R) {
+                float az = atan(R.z, R.x) / TWO_PI + 0.5;
+                float elev = clamp(R.y, 0.0, 1.0);
+                float vCoord = clamp(0.80 - pow(elev, 0.72) * 0.75, 0.03, 0.80);
+                mediump vec3 srgb = texture(uEnvMap, vec2(fract(az), vCoord)).rgb;
+                return (srgb * srgb) * mix(uSkyAmbient * 2.2, uSunColor * (0.85 + uSunEnergy * 0.35), 0.45);
+            }
+
             mediump vec3 acesToneMap(mediump vec3 x) {
                 return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
             }
@@ -684,19 +776,30 @@ class PbrShaderProgram {
                 if (uDetailScale > 0.5) {
                     mediump vec3 detailTex = texture(uAlbedoMap, vUv * uDetailScale + vec2(0.37, 0.19)).rgb;
                     mediump float detailLuma = dot(detailTex, vec3(0.299, 0.587, 0.114));
-                    baseRgb = clamp(baseRgb * mix(0.84, 1.18, detailLuma), 0.0, 1.0);
+                    baseRgb = clamp(baseRgb * mix(0.82, 1.18, detailLuma), 0.0, 1.0);
                 }
 
-                // Fast algebraic sRGB -> Linear (baseRgb^2 preserves crisp PBR contrast at 3x lower ALU cost)
+                // Fast algebraic sRGB -> Linear
                 mediump vec3 albedo = (baseRgb * baseRgb) * uAlbedoTint;
 
-                // Crisp normal mapping (real glTF tangent-space Normal Map + Nano Banana PBR detail OR luminance micro-bump)
                 float luma = dot(baseRgb, vec3(0.299, 0.587, 0.114));
                 vec3 N = normalize(vWorldNormal);
                 mediump float roughness = uRoughness;
                 mediump float metallic = uMetallic;
+                mediump float puddleMask = 0.0;
 
-                if (uUseNormalDetail > 0.5) {
+                if (uUseRoadNormal > 0.5) {
+                    // True OpenGL Tangent-Space Normal Map for Nano Banana Cracked Wet Asphalt!
+                    vec3 nMacro = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
+                    vec3 nMicro = texture(uNormalMap, vUv * 3.8 + vec2(0.23, 0.41)).xyz * 2.0 - 1.0;
+                    vec3 roadTanN = normalize(vec3(
+                        (nMacro.x + nMicro.x * 0.45) * 1.15,
+                        (nMacro.y + nMicro.y * 0.45) * 1.15,
+                        max(nMacro.z, 0.25)
+                    ));
+                    // Road planar basis: Tangent=+X, Bitangent=+Z, Normal=+Y
+                    N = normalize(vec3(roadTanN.x, roadTanN.z, roadTanN.y));
+                } else if (uUseNormalDetail > 0.5) {
                     vec3 dp1 = dFdx(vWorldPos);
                     vec3 dp2 = dFdy(vWorldPos);
                     vec2 duv1 = dFdx(vUv);
@@ -711,7 +814,6 @@ class PbrShaderProgram {
                     mapN.xy *= 1.12;
                     N = normalize(tbn * normalize(mapN));
 
-                    // Nano Banana brushed riveted armor detail modulation (micro-roughness & metallic wear!)
                     mediump vec3 detRgb = texture(uDetailMap, vUv * 3.5).rgb;
                     mediump float detLuma = dot(detRgb, vec3(0.299, 0.587, 0.114));
                     albedo *= mix(0.86, 1.16, detLuma);
@@ -725,20 +827,28 @@ class PbrShaderProgram {
                     }
                 }
 
-                // Wet urban rain puddles on dark asphalt zones
+                // Photorealistic TLOU Rainwater Puddles: darkens damp stone, flattens water surface normal to mirror-smooth (0,1,0)!
                 if (uWetFactor > 0.01) {
-                    float puddleNoise = sin(vWorldPos.x * 0.27) * cos(vWorldPos.z * 0.31) * 0.5 + 0.5;
-                    mediump float puddleMask = smoothstep(0.32, 0.14, luma) * smoothstep(0.35, 0.72, puddleNoise) * uWetFactor;
-                    roughness = clamp(mix(uRoughness, 0.10, puddleMask), 0.07, 0.96);
-                    metallic = clamp(uMetallic + puddleMask * 0.18, 0.0, 1.0);
-                    albedo *= mix(1.0, 0.65, puddleMask);
+                    float p1 = sin(vWorldPos.x * 0.23 + 0.5) * cos(vWorldPos.z * 0.27 - 0.4);
+                    float p2 = sin(vWorldPos.x * 0.51 - vWorldPos.z * 0.39) * 0.5;
+                    float puddleField = (p1 + p2) * 0.35 + 0.5;
+                    puddleMask = smoothstep(0.38, 0.14, luma) * smoothstep(0.32, 0.68, puddleField) * uWetFactor;
+                    float dampSheen = smoothstep(0.45, 0.78, puddleField) * 0.38 * uWetFactor;
+                    float effWet = max(puddleMask, dampSheen);
+                    if (uUseRoadNormal > 0.5) {
+                        // Standing water flattens normal completely while cracked asphalt edges stay tactile!
+                        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), puddleMask * 0.92));
+                    }
+                    roughness = clamp(mix(roughness, 0.06, effWet), 0.05, 0.94);
+                    metallic = clamp(metallic + puddleMask * 0.12, 0.0, 1.0);
+                    albedo *= mix(1.0, 0.52, effWet);
                 }
 
                 vec3 toCam = uCameraPos - vWorldPos;
                 float distToCam = length(toCam);
                 vec3 V = toCam / max(distToCam, 0.001);
                 float NdotV = max(dot(N, V), 0.001);
-                mediump vec3 F0 = mix(vec3(0.04), albedo, metallic);
+                mediump vec3 F0 = mix(vec3(0.045), albedo, metallic);
 
                 float roughSq = roughness * roughness;
                 float a2 = roughSq * roughSq;
@@ -746,9 +856,28 @@ class PbrShaderProgram {
                 float kGeom = (rPlus * rPlus) * 0.125;
 
                 // Primary DirectionalLight3D (Sun / Moon)
-                mediump vec3 Lo = evaluatePbrLight(N, V, NdotV, normalize(uSunDir), uSunColor * uSunEnergy, albedo, metallic, roughness, a2, kGeom, F0);
+                vec3 sunL = normalize(uSunDir);
+                mediump vec3 Lo = evaluatePbrLight(N, V, NdotV, sunL, uSunColor * uSunEnergy, albedo, metallic, roughness, a2, kGeom, F0);
 
-                // Dynamic OmniLight3Ds with squared-distance early rejection (skips sqrt for distant lights!)
+                // Dynamic TLOU Shoulder-Mounted Tactical Flashlight SpotLight3D!
+                if (uFlashIntensity > 0.02) {
+                    vec3 toFlash = uFlashPos - vWorldPos;
+                    float fDistSq = dot(toFlash, toFlash);
+                    if (fDistSq < 729.0) { // 27m max beam range
+                        float fDist = sqrt(fDistSq);
+                        vec3 fL = toFlash / max(fDist, 0.001);
+                        float coneCos = dot(-fL, normalize(uFlashDir));
+                        float spot = smoothstep(0.75, 0.94, coneCos);
+                        if (spot > 0.002) {
+                            float fAtten = clamp(1.0 - (fDist / 27.0), 0.0, 1.0);
+                            fAtten *= fAtten;
+                            mediump vec3 flashRad = vec3(1.0, 0.95, 0.84) * (uFlashIntensity * 3.6 * spot * fAtten);
+                            Lo += evaluatePbrLight(N, V, NdotV, fL, flashRad, albedo, metallic, roughness, a2, kGeom, F0);
+                        }
+                    }
+                }
+
+                // Dynamic OmniLight3Ds (Floodlights, Muzzle Flash, Bunkers)
                 for (int i = 0; i < 8; i++) {
                     if (i >= uPointLightCount) break;
                     vec4 lp = uPointLightPosRange[i];
@@ -765,12 +894,23 @@ class PbrShaderProgram {
                     }
                 }
 
-                // Hemisphere GI bounce + Wet Sky Specular Reflection
+                // Hemisphere GI Bounce + Real Equirectangular Sky Reflections on Rain Puddles & Metals!
                 mediump float hemi = N.y * 0.5 + 0.5;
-                mediump vec3 ambient = mix(uGroundAmbient, uSkyAmbient, hemi) * albedo;
+                mediump vec3 ambient = mix(uGroundAmbient, uSkyAmbient, hemi) * albedo * 1.15;
                 vec3 R = reflect(-V, N);
-                mediump float skyRefl = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-                ambient += uSkyAmbient * mix(0.05, 0.58, (1.0 - roughness)) * skyRefl * F0;
+                mediump vec3 envRefl = (uHasEnvMap > 0.5)
+                    ? sampleEnvSkyReflection(R)
+                    : (uSkyAmbient * clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+                mediump vec3 Fenv = fresnelSchlickFast(NdotV, F0);
+                mediump float smoothSpec = (1.0 - roughness);
+                ambient += envRefl * Fenv * mix(0.12, 1.45, smoothSpec * smoothSpec);
+
+                // Extra Wet Clearcoat Glint on Rainwater Puddles!
+                if (puddleMask > 0.02) {
+                    vec3 Hc = normalize(V + sunL);
+                    float clearcoat = pow(max(dot(N, Hc), 0.0), 120.0) * puddleMask * uSunEnergy * 0.85;
+                    Lo += uSunColor * clearcoat;
+                }
 
                 // Emission + Rim Fresnel
                 mediump vec3 emission = uEmissionColor * uEmissionEnergy;
@@ -781,16 +921,18 @@ class PbrShaderProgram {
 
                 mediump vec3 color = ambient + Lo + emission;
 
-                // Atmospheric distance fog
+                // Cinematic TLOU Height-Attenuated Volumetric Mist + Exponential Distance Fog!
                 if (uFogDensity > 0.0001) {
-                    float fogDist = max(distToCam - 12.0, 0.0) * uFogDensity;
-                    mediump float fogFactor = 1.0 - exp(-fogDist * fogDist * 1.15 - fogDist * 0.45);
-                    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 0.86));
+                    float heightFactor = mix(1.0, 1.38, exp(-max(vWorldPos.y, 0.0) * 0.24));
+                    float fogDist = max(distToCam - 10.0, 0.0) * uFogDensity * heightFactor;
+                    mediump float fogFactor = 1.0 - exp(-fogDist * fogDist * 1.15 - fogDist * 0.42);
+                    color = mix(color, uFogColor, clamp(fogFactor, 0.0, 0.88));
                 }
 
-                // ACES Filmic Tone Mapping + Fast sRGB gamma
+                // Cinematic TLOU ACES Filmic Tone Mapping + subtle cool-shadow / warm-highlight film balance!
                 color = acesToneMap(color * uExposure);
-                color = sqrt(color);
+                color = mix(color, color * vec3(0.96, 0.99, 1.02), 0.22);
+                color = sqrt(clamp(color, 0.0, 1.0));
 
                 fragColor = vec4(color, uAlpha);
             }

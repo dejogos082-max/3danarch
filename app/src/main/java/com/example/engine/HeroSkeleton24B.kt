@@ -5,20 +5,23 @@ import android.opengl.Matrix
 import com.example.game.WeaponType
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.acos
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Godot-Style 24-Bone Skeleton3D + AnimationTree + Dual Analytic 2-Bone IK + Real FBX Mocap Player
- * for COD MW2 Velikan (141,313 tris, 56 original textures) & Real Extracted FPS Arms.
+ * Godot-Style 24-Bone Skeleton3D + 2-Layer AnimationTree + Real 11-Clip FBX Mocap Player
+ * + Exact Two-Handed Firearm Grip & Wrist Alignment Solver for COD MW2 Velikan.
  *
- * v1.7 Upgrades:
- * - Real aerial flight phase in Sprint (38% stance / 62% swing -> BOTH boots clear the asphalt!)
- * - High butt-kick & athletic knee-drive recovery (up to 41cm boot clearance, zero glued-feet look!)
- * - Real Mixamo FBX Motion-Capture clips for Jump (velikan_jump.skan) and Combat Roll (velikan_roll.skan)
- * - Continuous 24-Bone Quaternion Pose Crossfade Smoother across ALL state transitions (zero snapping!)
+ * v1.9 TLOU Real Mocap Rebuild:
+ * - Layer 1 (Base Full-Body Mocap): Drives all 24 bones directly from 11 real retargeted FBX clips
+ *   (KinemIQ CC0 + Offir Stand_to_Walk & Crouch_Strafe) with phase-locked quaternion NLERP:
+ *   Idle, Stand-to-Walk, Walk, Jog, Sprint, Crouch Idle, Crouch Walk, Crouch Strafe, Jump (0.57s),
+ *   Camera-Forward Dodge Roll (0.63s), and Chest Hit Flinch (0.32s).
+ * - Layer 2 (TLOU Upper-Body Aim & Exact Firearm Grip): Layers natural spine aim-tracking,
+ *   measured .obj pistol-grip & foregrip sockets, 2-bone arm IK, and dedicated wrist/palm alignment
+ *   so both gloved hands hold Rifle, Shotgun, and Pistol cleanly in both 3rd-Person and 1st-Person!
  */
 class HeroSkeleton24B(
     context: Context,
@@ -31,17 +34,36 @@ class HeroSkeleton24B(
 ) {
     // 24 bones * 16 floats = 384 floats each (zero GC per frame!)
     private val globalPoses = FloatArray(BONE_COUNT * 16)
-    private val mocapPoses = FloatArray(BONE_COUNT * 16)
+    private val upperLayerPoses = FloatArray(BONE_COUNT * 16)
     private val smoothedPoses = FloatArray(BONE_COUNT * 16)
     private val skinPalette = FloatArray(BONE_COUNT * 16)
     private var hasSmoothedPose = false
     private val bindPos: FloatArray = heroMesh.bindPositions // 24 * 3 floats
 
-    // Real FBX mocap clips (extracted from animação_Jump.fbx & animação_Rolando.fbx!)
+    // All 11 Real FBX Mocap Clips (KinemIQ CC0 + Offir Stand-to-Walk & Crouch Strafe!)
+    private val clipIdle = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_idle.skan")
+    private val clipStandToWalk = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_stand_to_walk.skan")
+    private val clipWalk = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_walk.skan")
+    private val clipJog = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jog.skan")
+    private val clipSprint = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_sprint.skan")
+    private val clipCrouchIdle = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_crouch_idle.skan")
+    private val clipCrouchWalk = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_crouch_walk.skan")
+    private val clipCrouchStrafe = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_crouch_strafe.skan")
     private val clipJump = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_jump.skan")
     private val clipRoll = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_roll.skan")
-    private val mocapHips = FloatArray(3)
-    private val mocapQuats = FloatArray(BONE_COUNT * 4)
+    private val clipHit = SkinnedAnimClip.loadFromAssets(context, "anims/velikan_hit.skan")
+
+    // Zero-GC quaternion & hips scratch buffers for multi-clip AnimationTree blending
+    private val standHips = FloatArray(3)
+    private val standQuats = FloatArray(BONE_COUNT * 4)
+    private val crouchHips = FloatArray(3)
+    private val crouchQuats = FloatArray(BONE_COUNT * 4)
+    private val tmpHipsA = FloatArray(3)
+    private val tmpQuatsA = FloatArray(BONE_COUNT * 4)
+    private val tmpHipsB = FloatArray(3)
+    private val tmpQuatsB = FloatArray(BONE_COUNT * 4)
+    private val finalHips = FloatArray(3)
+    private val finalQuats = FloatArray(BONE_COUNT * 4)
     private val blendScratchQ = FloatArray(8)
     private val mRollHandWeapon = FloatArray(16)
 
@@ -56,13 +78,10 @@ class HeroSkeleton24B(
     private val mMvp = FloatArray(16)
     private val mTmpA = FloatArray(16)
     private val mTmpB = FloatArray(16)
+    private val mHandTarget = FloatArray(16)
     private val mIdentity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
     // Reusable 3D point scratch buffers
-    private val pHip = FloatArray(3)
-    private val pKnee = FloatArray(3)
-    private val pAnkle = FloatArray(3)
-    private val pToe = FloatArray(3)
     private val pShoulder = FloatArray(3)
     private val pElbow = FloatArray(3)
     private val pHand = FloatArray(3)
@@ -76,22 +95,21 @@ class HeroSkeleton24B(
     private val matWeapon = StandardMaterial3D(
         texture = TextureId.WEAPON_GUNMETAL,
         albedoTint = Color3(0.96f, 0.98f, 1.0f),
-        metallic = 0.84f,
-        roughness = 0.25f,
-        bumpStrength = 0.48f
+        metallic = 0.86f,
+        roughness = 0.24f,
+        bumpStrength = 0.50f,
+        wetFactor = 0.45f
     )
 
     init {
-        // Precompute exact rest-pose segment frames & lengths directly from the .skm bind positions!
-        precomputeSegment(B_THIGH_L, B_SHIN_L, 0f, 0f, 1f)
-        precomputeSegment(B_SHIN_L, B_FOOT_L, 0f, 0f, 1f)
-        precomputeSegment(B_THIGH_R, B_SHIN_R, 0f, 0f, 1f)
-        precomputeSegment(B_SHIN_R, B_FOOT_R, 0f, 0f, 1f)
-
+        // Precompute exact rest-pose arm segment frames & lengths directly from Velikan's .skm2 bind pose!
         precomputeSegment(B_UPPER_ARM_L, B_FOREARM_L, 0f, 0f, -1f)
         precomputeSegment(B_FOREARM_L, B_HAND_L, 0f, 0f, -1f)
         precomputeSegment(B_UPPER_ARM_R, B_FOREARM_R, 0f, 0f, -1f)
         precomputeSegment(B_FOREARM_R, B_HAND_R, 0f, 0f, -1f)
+        // Also precompute hand bind frames using the exact forearm-to-hand direction so wrist orientation aligns cleanly!
+        System.arraycopy(bindSegmentFrames[B_FOREARM_L], 0, bindSegmentFrames[B_HAND_L], 0, 9)
+        System.arraycopy(bindSegmentFrames[B_FOREARM_R], 0, bindSegmentFrames[B_HAND_R], 0, 9)
     }
 
     private fun precomputeSegment(parentBone: Int, childBone: Int, poleX: Float, poleY: Float, poleZ: Float) {
@@ -107,9 +125,8 @@ class HeroSkeleton24B(
     }
 
     /**
-     * Evaluates the entire 24-bone TLOU Skeleton3D & renders:
-     * 1. The 11,688-triangle continuous skinned survivor in 1 draw call (SkinnedHeroShader)
-     * 2. The active firearm locked to the right hand socket (PbrShaderProgram)
+     * Evaluates the full 2-Layer Godot AnimationTree (11 real FBX mocap clips + TLOU Upper-Body Aim
+     * & Exact Two-Handed Weapon Grip) and renders Velikan + active firearm in Third-Person.
      */
     fun drawHeroTPS(
         x: Float,
@@ -123,25 +140,29 @@ class HeroSkeleton24B(
         localMoveRight: Float,
         speedRatio: Float,
         stridePhase: Float,
+        locoAnimTime: Float,
         idleTime: Float,
         crouchBlend: Float,
+        crouchStrafeBlend: Float,
+        standToWalkTime: Float,
+        standToWalkBlend: Float,
+        hitFlinchTime: Float,
+        hitFlinchBlend: Float,
         leanPitchDeg: Float,
         leanRollDeg: Float,
         breathTension: Float,
-        combatAlertBlend: Float,     // 0 = TLOU relaxed low-ready, 1 = high-ready combat alert
+        combatAlertBlend: Float,
         adsBlend: Float,
         recoilKick: Float,
         reloadProgress: Float,
-        weaponSwapProgress: Float,   // 0 = idle, 0..1 = holster/sling -> swap -> draw
-        backpackSwayX: Float,        // Spring-damper horizontal sway
-        backpackSwayY: Float,        // Spring-damper vertical bounce
-        turnPivotPulse: Float,
-        brakePlantBlend: Float,
-        jumpBlend: Float,            // 0..1 smooth crossfade into real FBX Jump mocap
+        weaponSwapProgress: Float,
+        backpackSwayX: Float,
+        backpackSwayY: Float,
+        jumpBlend: Float,
         jumpAnimTime: Float,
-        rollBlend: Float,            // 0..1 smooth crossfade into real FBX Roll mocap
+        rollBlend: Float,
         rollAnimTime: Float,
-        landSquash: Float,           // 0..1 landing impact knee/hip compression
+        landSquash: Float,
         hitFlash: Float,
         weapon: WeaponType,
         env: WorldEnvironment3D,
@@ -151,242 +172,301 @@ class HeroSkeleton24B(
         vpMatrix: FloatArray
     ) {
         val moveAmt = speedRatio.coerceIn(0f, 1f)
-        val strideActive = smoothstep(((moveAmt - 0.025f) / 0.13f).coerceIn(0f, 1f))
-        val sprintAmt = ((speedRatio - 0.56f) / 0.44f).coerceIn(0f, 1f) * (1f - crouchBlend * 0.85f)
+        val crouchW = smoothstep(crouchBlend.coerceIn(0f, 1f))
+        val jumpW = smoothstep(jumpBlend.coerceIn(0f, 1f))
+        val rollW = smoothstep(rollBlend.coerceIn(0f, 1f))
+        val hitW = smoothstep(hitFlinchBlend.coerceIn(0f, 1f))
+        val stwW = smoothstep(standToWalkBlend.coerceIn(0f, 1f))
         val alert = maxOf(combatAlertBlend, adsBlend).coerceIn(0f, 1f)
-        val idleWeight = (1f - moveAmt * 3.5f).coerceIn(0f, 1f)
 
-        // 1. Living Idle: Organic Breathing + Slow Hip Weight-Shift + Ambient Street Head-Scan!
-        val breathFreq = 1.95f + breathTension * 2.5f
+        // =====================================================================
+        // LAYER 1: FULL-BODY REAL FBX MOCAP ANIMATIONTREE (KinemIQ + Offir!)
+        // =====================================================================
+        // Normalized gait phase [0, 1) keeps Walk, Jog, Sprint & CrouchWalk 100% foot-phase locked!
+        var cycleFrac = locoAnimTime % 1f
+        if (cycleFrac < 0f) cycleFrac += 1f
+
+        // 1A. Standing Locomotion BlendSpace1D: Idle -> Walk -> Jog -> Sprint (+ Offir Stand-to-Walk!)
+        sampleOrIdentity(clipIdle, idleTime, loop = true, standHips, standQuats)
+
+        if (moveAmt > 0.015f) {
+            val walkClip = clipWalk ?: clipIdle
+            val jogClip = clipJog ?: walkClip
+            val sprintClip = clipSprint ?: jogClip
+
+            if (moveAmt < 0.42f) {
+                val w = smoothstep((moveAmt / 0.42f).coerceIn(0f, 1f))
+                sampleNormalized(walkClip, cycleFrac, tmpHipsA, tmpQuatsA)
+                PoseBlender24B.blendQuatPoses(standHips, standQuats, tmpHipsA, tmpQuatsA, w, standHips, standQuats)
+            } else if (moveAmt < 0.76f) {
+                val w = smoothstep(((moveAmt - 0.42f) / 0.34f).coerceIn(0f, 1f))
+                sampleNormalized(walkClip, cycleFrac, tmpHipsA, tmpQuatsA)
+                sampleNormalized(jogClip, cycleFrac, tmpHipsB, tmpQuatsB)
+                PoseBlender24B.blendQuatPoses(tmpHipsA, tmpQuatsA, tmpHipsB, tmpQuatsB, w, standHips, standQuats)
+            } else {
+                val w = smoothstep(((moveAmt - 0.76f) / 0.24f).coerceIn(0f, 1f))
+                sampleNormalized(jogClip, cycleFrac, tmpHipsA, tmpQuatsA)
+                sampleNormalized(sprintClip, cycleFrac, tmpHipsB, tmpQuatsB)
+                PoseBlender24B.blendQuatPoses(tmpHipsA, tmpQuatsA, tmpHipsB, tmpQuatsB, w, standHips, standQuats)
+            }
+        }
+
+        // Layer Offir Stand_to_Walk initiation smoothly when pushing off from idle!
+        if (stwW > 0.01f && clipStandToWalk != null) {
+            clipStandToWalk.sample(standToWalkTime, loop = false, tmpHipsA, tmpQuatsA)
+            PoseBlender24B.blendQuatPoses(standHips, standQuats, tmpHipsA, tmpQuatsA, stwW * 0.78f, standHips, standQuats)
+        }
+
+        // 1B. Crouched Locomotion BlendSpace: CrouchIdle <-> CrouchWalk <-> Offir CrouchStrafe!
+        if (crouchW > 0.005f) {
+            sampleOrIdentity(clipCrouchIdle, idleTime, loop = true, crouchHips, crouchQuats)
+            val crouchMoveW = smoothstep((moveAmt / 0.28f).coerceIn(0f, 1f))
+            if (crouchMoveW > 0.01f) {
+                sampleNormalized(clipCrouchWalk ?: clipCrouchIdle, cycleFrac, tmpHipsA, tmpQuatsA)
+                val strafeW = smoothstep(crouchStrafeBlend.coerceIn(0f, 1f))
+                if (strafeW > 0.01f && clipCrouchStrafe != null) {
+                    sampleNormalized(clipCrouchStrafe, cycleFrac, tmpHipsB, tmpQuatsB)
+                    PoseBlender24B.blendQuatPoses(tmpHipsA, tmpQuatsA, tmpHipsB, tmpQuatsB, strafeW, tmpHipsA, tmpQuatsA)
+                }
+                PoseBlender24B.blendQuatPoses(crouchHips, crouchQuats, tmpHipsA, tmpQuatsA, crouchMoveW, crouchHips, crouchQuats)
+            }
+            PoseBlender24B.blendQuatPoses(standHips, standQuats, crouchHips, crouchQuats, crouchW, finalHips, finalQuats)
+        } else {
+            System.arraycopy(standHips, 0, finalHips, 0, 3)
+            System.arraycopy(standQuats, 0, finalQuats, 0, BONE_COUNT * 4)
+        }
+
+        // 1C. Chest Hit Flinch (KinemIQ Hit_to_the_chest.fbx)
+        if (hitW > 0.01f && clipHit != null) {
+            clipHit.sample(hitFlinchTime, loop = false, tmpHipsA, tmpQuatsA)
+            PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, hitW * 0.70f, finalHips, finalQuats)
+        }
+
+        // 1D. Crisp 3-Phase Jump (KinemIQ Jump_take_off + Jump_in_the_air + Jump_landing, 0.57s!)
+        if (jumpW > 0.005f && clipJump != null) {
+            clipJump.sample(jumpAnimTime, loop = false, tmpHipsA, tmpQuatsA)
+            PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, jumpW, finalHips, finalQuats)
+        }
+
+        // 1E. Camera-Forward Dodge Roll (KinemIQ Dodge_roll, 0.63s, verified +Z forward!)
+        if (rollW > 0.005f && clipRoll != null) {
+            clipRoll.sample(rollAnimTime, loop = false, tmpHipsA, tmpQuatsA)
+            PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, rollW, finalHips, finalQuats)
+        }
+
+        // Reconstruct all 24 global bone matrices from the blended FBX mocap quaternions!
+        val landCompressionY = -landSquash * 0.095f * (1f - rollW) * (1f - jumpW)
+        PoseBlender24B.buildGlobalPosesFromQuats(
+            bindPos = bindPos,
+            hipsDelta = finalHips,
+            quats = finalQuats,
+            outGlobalPoses = globalPoses,
+            extraPelvisY = landCompressionY
+        )
+
+        // Exact Ground-Contact Foot-Sole Clamp (keeps boots touching asphalt cleanly with zero floor sinking!)
+        val groundClampW = (1f - rollW) * (1f - jumpW)
+        if (groundClampW > 0.01f) {
+            val minFootY = min(
+                min(globalPoses[B_FOOT_L * 16 + 13], globalPoses[B_FOOT_R * 16 + 13]),
+                min(globalPoses[B_TOE_L * 16 + 13], globalPoses[B_TOE_R * 16 + 13])
+            )
+            val targetMinY = 0.045f
+            val liftY = (targetMinY - minFootY).coerceIn(-0.08f, 0.24f) * groundClampW
+            if (abs(liftY) > 0.001f) {
+                for (b in 1 until BONE_COUNT) {
+                    globalPoses[b * 16 + 13] += liftY
+                }
+            }
+        }
+
+        // =====================================================================
+        // LAYER 2: TLOU UPPER-BODY AIM TRACKING + EXACT TWO-HANDED WEAPON GRIP!
+        // =====================================================================
+        // Copy Layer-1 mocap into upperLayerPoses so pelvis & legs stay 100% pure FBX mocap!
+        System.arraycopy(globalPoses, 0, upperLayerPoses, 0, BONE_COUNT * 16)
+
+        val breathFreq = 1.95f + breathTension * 2.4f
         val breathWave = sin(idleTime * breathFreq)
-        val breathAmp = (0.010f + breathTension * 0.015f) * (1f - moveAmt * 0.45f)
-        val breathY = breathWave * breathAmp
-
-        val idleHipShift = sin(idleTime * 0.85f) * 0.026f * idleWeight * (1f - adsBlend * 0.8f)
-        val idleHipRoll = sin(idleTime * 0.85f) * 2.4f * idleWeight * (1f - adsBlend * 0.8f)
-        val ambientHeadScanYaw = (sin(idleTime * 0.62f) * 18f + sin(idleTime * 1.41f) * 7f) *
-            idleWeight * (1f - alert * 0.88f) * (1f - adsBlend)
-
-        // 2. Natural Athletic Pelvis Kinematics with Real Sprint Aerial Vault & Landing Compression:
-        //    - Dynamic flight bounce (+0.072m during sprint double-flight, +0.052m in walk)
-        //    - Crisp contact dip + landing squash + braking compression
-        //    - Expressive hip counter-rotation (+13.5 deg) & lateral support shift!
-        val strideSin = sin(stridePhase)
-        val strideCos = cos(stridePhase)
-        val absSin = abs(strideSin)
-        val aerialVault = absSin * ((0.052f + sprintAmt * 0.032f) * moveAmt * (1f - crouchBlend * 0.48f))
-        val contactDip = (1f - absSin) * (0.034f * moveAmt * (1f - crouchBlend * 0.30f)) +
-            brakePlantBlend * 0.062f + landSquash * 0.145f
-        val stanceShift = -strideSin * strideActive
-
-        val pelvisDropCrouch = crouchBlend * 0.305f
-        val basePelvisY = bindPos[B_PELVIS * 3 + 1]
-        val pelvisY = (basePelvisY - pelvisDropCrouch - sprintAmt * 0.045f - contactDip + aerialVault + breathY)
-            .coerceAtLeast(0.50f)
-        val pelvisX = stanceShift * (0.044f + sprintAmt * 0.014f) + idleHipShift
-        val pelvisZ = -crouchBlend * 0.055f - brakePlantBlend * 0.035f + sprintAmt * 0.025f
-
-        val pelvisRoll = stanceShift * (4.8f + sprintAmt * 2.2f) + leanRollDeg * 0.36f + idleHipRoll
-        val pelvisTwist = strideCos * ((11.5f + sprintAmt * 4.5f) * strideActive * (1f - crouchBlend * 0.30f)) +
-            localMoveRight * (-10f * moveAmt) + brakePlantBlend * (-7.5f)
-        val pelvisPitch = crouchBlend * 9f + leanPitchDeg * 0.26f + sprintAmt * 5.5f - brakePlantBlend * 4.5f + landSquash * 10f
-
-        // B0: ROOT (identity in character space; world placement handled by uModel!)
-        setBoneIdentity(B_ROOT)
-
-        // B1: PELVIS
-        Matrix.setIdentityM(mTmpA, 0)
-        Matrix.translateM(mTmpA, 0, pelvisX, pelvisY, pelvisZ)
-        Matrix.rotateM(mTmpA, 0, pelvisTwist, 0f, 1f, 0f)
-        Matrix.rotateM(mTmpA, 0, pelvisRoll, 0f, 0f, 1f)
-        Matrix.rotateM(mTmpA, 0, pelvisPitch, 1f, 0f, 0f)
-        writeGlobalBone(B_PELVIS, mTmpA)
-
-        // 3. THREE-SEGMENT ARTICULATED SPINE (SpineLower -> SpineMid -> SpineChest)
-        val relaxedStanceTwist = lerp(6f, 15f, alert) * (1f - adsBlend * 0.22f)
-        val combatYawLead = aimYawOffsetDeg.coerceIn(-50f, 50f)
-        val totalSpineTwist = -pelvisTwist * 0.72f + relaxedStanceTwist + combatYawLead
-        val totalSpinePitch = lerp(2.5f, 6.0f, alert) + crouchBlend * 22f + sprintAmt * 13f +
-            leanPitchDeg * 0.72f - adsBlend * 3.5f - recoilKick * 6.5f +
-            breathWave * (0.85f + breathTension * 1.45f)
-        val totalSpineRoll = leanRollDeg * 0.65f - strideCos * 2.4f * moveAmt - idleHipRoll * 0.7f
-
-        // Distribute smoothly across lumbar (28%), mid-thoracic (36%), upper-chest (36%)
-        setChildBoneEuler(B_SPINE_LOWER, B_PELVIS, totalSpinePitch * 0.28f, totalSpineTwist * 0.28f, totalSpineRoll * 0.28f)
-        setChildBoneEuler(B_SPINE_MID, B_SPINE_LOWER, totalSpinePitch * 0.36f, totalSpineTwist * 0.36f, totalSpineRoll * 0.36f)
-        setChildBoneEuler(B_SPINE_CHEST, B_SPINE_MID, totalSpinePitch * 0.36f, totalSpineTwist * 0.36f, totalSpineRoll * 0.36f)
-
-        // 4. NECK & HEAD (Look-At IK tracks camera cleanly + cheek-weld ADS + relaxed street scan)
-        val headYaw = (-relaxedStanceTwist * 0.75f + aimYawOffsetDeg * 0.30f + ambientHeadScanYaw).coerceIn(-36f, 36f)
-        val headPitch = (-aimPitchDeg * 0.78f - totalSpinePitch * 0.76f + recoilKick * 2.4f).coerceIn(-36f, 30f)
-        val headRoll = -totalSpineRoll * 0.60f + adsBlend * 8.5f
-        setChildBoneEuler(B_NECK, B_SPINE_CHEST, headPitch * 0.38f, headYaw * 0.38f, headRoll * 0.35f)
-        setChildBoneEuler(B_HEAD, B_NECK, headPitch * 0.62f, headYaw * 0.62f, headRoll * 0.65f)
-
-        // 5. CLAVICLES (Dynamic Shoulder Elevation & Protraction during Aim, Recoil, Breathing & Swap!)
-        val swapCurve = evaluateSwapEnvelope(weaponSwapProgress)
-        val clavBreathLift = breathWave * (1.2f + breathTension * 1.8f)
-        val clavRLift = -(adsBlend * 7.5f + alert * 3.2f + recoilKick * 4.5f + swapCurve * 14f + clavBreathLift)
-        val clavRProtract = -(alert * 6.5f + adsBlend * 5.0f)
-        val clavLLift = (adsBlend * 5.0f + alert * 2.5f + clavBreathLift)
-        val clavLProtract = (alert * 8.0f + adsBlend * 6.0f)
-        setChildBoneEuler(B_CLAVICLE_L, B_SPINE_CHEST, 0f, clavLProtract, clavLLift)
-        setChildBoneEuler(B_CLAVICLE_R, B_SPINE_CHEST, 0f, clavRProtract, clavRLift)
-
-        // 6. PHYSICAL SPRING-DAMPER TACTICAL POUCHES & GEAR SWAY (Bone 23!)
-        // Drives Velikan's real cosmetic bags, zippouches, zipties, knife & grenade packs on footsteps/sprint/recoil!
-        val packPitch = (backpackSwayY * 14f + recoilKick * 3.5f + sprintAmt * 3.5f + crouchBlend * 2.5f).coerceIn(-10f, 12f)
-        val packRoll = (backpackSwayX * 13f + strideCos * 1.6f * moveAmt).coerceIn(-9f, 9f)
-        val packYaw = (-backpackSwayX * 7f).coerceIn(-6f, 6f)
-        setChildBoneEuler(B_BACKPACK, B_SPINE_CHEST, packPitch, packYaw, packRoll)
-
-        // 7. 100% TLOU DISTANCE-MATCHED ATHLETIC 2-BONE LEG IK + HIGH KNEE DRIVE + TOE-BOX BEND!
-        //    Exact 1:1 ground speed sync (0.000mm slide!), boots reach forward ahead of pelvis with
-        //    high athletic knee drive, crisp heel-strike, flat stance, toe-off peel & braking plant-step!
-        val dirMag = sqrt(localMoveFwd * localMoveFwd + localMoveRight * localMoveRight)
-        val nf = if (dirMag > 0.01f) localMoveFwd / dirMag else 1f
-        val nr = if (dirMag > 0.01f) localMoveRight / dirMag else 0f
-
-        solveAndApplyTlouAthleticLeg(
-            isLeft = true,
-            phase = stridePhase,
-            nf = nf,
-            nr = nr,
-            moveAmt = moveAmt,
-            strideActive = strideActive,
-            sprintAmt = sprintAmt,
-            crouchBlend = crouchBlend,
-            brakePlantBlend = brakePlantBlend,
-            turnPivotPulse = turnPivotPulse
-        )
-        solveAndApplyTlouAthleticLeg(
-            isLeft = false,
-            phase = stridePhase + PI.toFloat(),
-            nf = nf,
-            nr = nr,
-            moveAmt = moveAmt,
-            strideActive = strideActive,
-            sprintAmt = sprintAmt,
-            crouchBlend = crouchBlend,
-            brakePlantBlend = brakePlantBlend,
-            turnPivotPulse = turnPivotPulse
-        )
-
-        // 8. FIREARM SOCKET IN CHARACTER SPACE (Relaxed Low-Ready <-> High-Ready <-> ADS <-> Reload <-> Swap!)
+        val idleWeight = (1f - moveAmt * 3.2f).coerceIn(0f, 1f)
+        val sprintAmt = ((speedRatio - 0.56f) / 0.44f).coerceIn(0f, 1f) * (1f - crouchW * 0.85f)
         val reloadEnv = evaluateReloadEnvelope(reloadProgress)
-        val strideArmSway = strideSin * (0.022f * moveAmt * (1f - adsBlend * 0.72f))
-        val breathArmY = breathWave * (0.009f + breathTension * 0.010f) * (1f - adsBlend * 0.65f)
-        val sprintLow = sprintAmt * (1f - adsBlend)
+        val swapCurve = evaluateSwapEnvelope(weaponSwapProgress)
         val relaxedBlend = (1f - alert) * (1f - reloadEnv) * (1f - swapCurve)
 
-        // Weapon anchor calibrated for COD MW2 Velikan's broad ballistic plate carrier (SpineChest bind = (0.002, 1.468, -0.084))
-        // Combat High-Ready vs. Relaxed Low-Ready vs. ADS cheek-weld (zero chest-rig clipping!)
-        val baseX = lerp(-0.195f, -0.115f, adsBlend) + relaxedBlend * 0.065f + strideArmSway * 0.5f
-        val baseY = lerp(-0.085f, -0.005f, adsBlend) - relaxedBlend * 0.125f - sprintLow * 0.065f +
-            sin(Math.toRadians(aimPitchDeg.toDouble())).toFloat() * 0.18f + breathArmY
-        val baseZ = lerp(0.415f, 0.375f, adsBlend) - relaxedBlend * 0.055f - recoilKick * 0.075f
+        // Smooth TLOU Upper-Body Aiming over Mocap Pelvis (rebuilds B_SPINE_LOWER..B_HEAD & CLAVICLES cleanly!)
+        val stanceTwist = lerp(8f, 16f, alert) * (1f - adsBlend * 0.20f)
+        val combatYawLead = aimYawOffsetDeg.coerceIn(-48f, 48f)
+        val totalSpineTwist = stanceTwist + combatYawLead
+        val totalSpinePitch = lerp(3.5f, 6.5f, alert) + crouchW * 18f + sprintAmt * 11f +
+            leanPitchDeg * 0.55f - adsBlend * 3.5f - recoilKick * 5.8f +
+            breathWave * (0.75f + breathTension * 1.25f) + hitW * -14f
+        val totalSpineRoll = leanRollDeg * 0.50f - adsBlend * 2.5f
 
-        val basePitch = -aimPitchDeg * 0.85f * (1f - relaxedBlend * 0.7f) +
-            relaxedBlend * 30f + sprintLow * 26f - recoilKick * 12f - reloadEnv * 18f
-        val baseYaw = lerp(-4f, 0f, adsBlend) + relaxedBlend * 32f + sprintLow * 24f
-        val baseRoll = reloadEnv * 34f - relaxedBlend * 12f
+        setChildBoneEulerOn(upperLayerPoses, B_SPINE_LOWER, B_PELVIS, totalSpinePitch * 0.24f, totalSpineTwist * 0.24f, totalSpineRoll * 0.24f)
+        setChildBoneEulerOn(upperLayerPoses, B_SPINE_MID, B_SPINE_LOWER, totalSpinePitch * 0.36f, totalSpineTwist * 0.36f, totalSpineRoll * 0.36f)
+        setChildBoneEulerOn(upperLayerPoses, B_SPINE_CHEST, B_SPINE_MID, totalSpinePitch * 0.40f, totalSpineTwist * 0.40f, totalSpineRoll * 0.40f)
 
-        // Weapon Swap Choreography: sweep weapon cleanly to Velikan's shoulder sling (rifle/shotgun) or thigh holster (pistol)!
-        val isHolsterWeapon = weapon == WeaponType.PISTOL
-        val swapTargetX = if (isHolsterWeapon) -0.25f else -0.22f
-        val swapTargetY = if (isHolsterWeapon) -0.44f else 0.06f
-        val swapTargetZ = if (isHolsterWeapon) 0.06f else -0.18f
-        val swapPitch = if (isHolsterWeapon) 74f else -112f
-        val swapYaw = if (isHolsterWeapon) -22f else 28f
+        val ambientScanYaw = sin(idleTime * 0.62f) * 14f * idleWeight * (1f - alert * 0.88f) * (1f - adsBlend)
+        val headYaw = (-stanceTwist * 0.72f + aimYawOffsetDeg * 0.34f + ambientScanYaw).coerceIn(-38f, 38f)
+        val headPitch = (-aimPitchDeg * 0.78f - totalSpinePitch * 0.74f + recoilKick * 2.2f).coerceIn(-36f, 28f)
+        val headRoll = -totalSpineRoll * 0.60f + adsBlend * 7.5f
+        setChildBoneEulerOn(upperLayerPoses, B_NECK, B_SPINE_CHEST, headPitch * 0.38f, headYaw * 0.38f, headRoll * 0.35f)
+        setChildBoneEulerOn(upperLayerPoses, B_HEAD, B_NECK, headPitch * 0.62f, headYaw * 0.62f, headRoll * 0.65f)
 
-        val wpLocX = lerp(baseX, swapTargetX, swapCurve)
-        val wpLocY = lerp(baseY, swapTargetY, swapCurve)
-        val wpLocZ = lerp(baseZ, swapTargetZ, swapCurve)
-        val wpPitch = lerp(basePitch, swapPitch, swapCurve)
-        val wpYaw = lerp(baseYaw, swapYaw, swapCurve)
-        val wpRoll = lerp(baseRoll, 0f, swapCurve)
+        val clavBreath = breathWave * (1.1f + breathTension * 1.6f)
+        val clavRLift = -(adsBlend * 7.0f + alert * 3.5f + recoilKick * 4.2f + swapCurve * 13f + clavBreath)
+        val clavRProtract = -(alert * 7.0f + adsBlend * 5.5f)
+        val clavLLift = (adsBlend * 4.5f + alert * 2.5f + clavBreath)
+        val clavLProtract = (alert * 8.5f + adsBlend * 6.5f)
+        setChildBoneEulerOn(upperLayerPoses, B_CLAVICLE_L, B_SPINE_CHEST, 0f, clavLProtract, clavLLift)
+        setChildBoneEulerOn(upperLayerPoses, B_CLAVICLE_R, B_SPINE_CHEST, 0f, clavRProtract, clavRLift)
 
-        // Build mWeaponChar = GlobalPose[SPINE_CHEST] * LocalWeaponOffset
+        val packPitch = (backpackSwayY * 13f + recoilKick * 3.2f + sprintAmt * 3.5f + crouchW * 2.5f).coerceIn(-12f, 14f)
+        val packRoll = (backpackSwayX * 12f + cos(stridePhase) * 1.8f * moveAmt).coerceIn(-11f, 11f)
+        val packYaw = (-backpackSwayX * 6.5f).coerceIn(-7f, 7f)
+        setChildBoneEulerOn(upperLayerPoses, B_BACKPACK, B_SPINE_CHEST, packPitch, packYaw, packRoll)
+
+        // Exact TLOU Firearm Anchor relative to Chest (Low-Ready <-> High-Ready <-> ADS <-> Reload/Swap)
+        val strideArmSway = sin(stridePhase) * (0.018f * moveAmt * (1f - adsBlend * 0.72f))
+        val breathArmY = breathWave * (0.008f + breathTension * 0.009f) * (1f - adsBlend * 0.65f)
+        val sprintLow = sprintAmt * (1f - adsBlend)
+
+        val isPistol = weapon == WeaponType.PISTOL
+        val armedX = lerp(if (isPistol) -0.145f else -0.178f, -0.105f, adsBlend) + relaxedBlend * 0.055f + strideArmSway * 0.45f
+        val armedY = lerp(if (isPistol) -0.055f else -0.072f, 0.002f, adsBlend) - relaxedBlend * 0.115f - sprintLow * 0.058f +
+            sin(Math.toRadians(aimPitchDeg.toDouble())).toFloat() * 0.17f + breathArmY
+        val armedZ = lerp(if (isPistol) 0.430f else 0.395f, if (isPistol) 0.415f else 0.355f, adsBlend) -
+            relaxedBlend * 0.050f - recoilKick * 0.068f
+
+        val armedPitch = -aimPitchDeg * 0.85f * (1f - relaxedBlend * 0.68f) +
+            relaxedBlend * 26f + sprintLow * 22f - recoilKick * 11f - reloadEnv * 16f
+        val armedYaw = lerp(if (isPistol) -2f else -5f, 0f, adsBlend) + relaxedBlend * 28f + sprintLow * 22f
+        val armedRoll = reloadEnv * 32f - relaxedBlend * 10f
+
+        val swapTargetX = if (isPistol) -0.24f else -0.21f
+        val swapTargetY = if (isPistol) -0.42f else 0.06f
+        val swapTargetZ = if (isPistol) 0.06f else -0.17f
+        val swapPitch = if (isPistol) 72f else -110f
+        val swapYaw = if (isPistol) -20f else 26f
+
+        val wpLocX = lerp(armedX, swapTargetX, swapCurve)
+        val wpLocY = lerp(armedY, swapTargetY, swapCurve)
+        val wpLocZ = lerp(armedZ, swapTargetZ, swapCurve)
+        val wpPitch = lerp(armedPitch, swapPitch, swapCurve)
+        val wpYaw = lerp(armedYaw, swapYaw, swapCurve)
+        val wpRoll = lerp(armedRoll, 0f, swapCurve)
+
+        // Compute Firearm Matrix in Character Space from Upper-Layer Chest
         Matrix.setIdentityM(mTmpA, 0)
         Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
         Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
         Matrix.rotateM(mTmpA, 0, wpPitch, 1f, 0f, 0f)
         Matrix.rotateM(mTmpA, 0, wpRoll, 0f, 0f, 1f)
-        Matrix.multiplyMM(mWeaponChar, 0, globalPoses, B_SPINE_CHEST * 16, mTmpA, 0)
+        Matrix.multiplyMM(mWeaponChar, 0, upperLayerPoses, B_SPINE_CHEST * 16, mTmpA, 0)
 
-        // 9. DUAL ANALYTIC 2-BONE ARM IK — BOTH HANDS LOCKED DEAD-ON TO WEAPON SOCKETS!
-        // Right Trigger Hand socket on firearm pistol grip (local weapon space: (0, -0.05, -0.08))
-        transformPoint(mWeaponChar, -0.015f, -0.055f, -0.085f, pTargetR)
-        solveAndApplyIkArm(isLeft = false, targetPos = pTargetR)
-
-        // Left Support Hand socket: foregrip in combat, 3-stage mag pouch / charging handle in reload, relaxed chest in swap!
-        val foregripZ = when (weapon) {
-            WeaponType.ASSAULT_RIFLE -> 0.24f
-            WeaponType.SHOTGUN -> 0.22f
-            WeaponType.PISTOL -> -0.02f
+        // EXACT CALIBRATED TWO-HANDED FIREARM SOCKETS (matched to measured .obj weapon bounds!)
+        val rGripX: Float; val rGripY: Float; val rGripZ: Float
+        val lGripX: Float; val lGripY: Float; val lGripZ: Float
+        when (weapon) {
+            WeaponType.ASSAULT_RIFLE -> {
+                // weapon_rifle.obj: Z=[-0.31, +0.82], pistol grip @ (0, -0.075, -0.095), handguard @ (0, -0.020, +0.270)
+                rGripX = -0.008f; rGripY = -0.072f; rGripZ = -0.095f
+                lGripX = 0.012f; lGripY = -0.022f; lGripZ = 0.265f
+            }
+            WeaponType.SHOTGUN -> {
+                // weapon_shotgun.obj: Z=[-0.335, +0.79], stock grip @ (0, -0.055, -0.115), pump @ (0, -0.025, +0.265)
+                rGripX = -0.008f; rGripY = -0.054f; rGripZ = -0.115f
+                lGripX = 0.012f; lGripY = -0.026f; lGripZ = 0.260f
+            }
+            WeaponType.PISTOL -> {
+                // weapon_pistol.obj: Z=[-0.031, +0.28], grip @ (0, -0.068, +0.005), support wrap @ (+0.016, -0.070, +0.036)
+                rGripX = -0.006f; rGripY = -0.066f; rGripZ = 0.005f
+                lGripX = 0.018f; lGripY = -0.070f; lGripZ = 0.036f
+            }
         }
-        val foregripY = if (weapon == WeaponType.PISTOL) -0.06f else -0.025f
-        transformPoint(mWeaponChar, 0.025f, foregripY, foregripZ, pTargetL)
 
+        // Solve Right Trigger Arm IK + Wrist/Palm Grip Alignment onto Pistol Grip!
+        transformPoint(mWeaponChar, rGripX, rGripY, rGripZ, pTargetR)
+        solveAndApplyIkArmWithGrip(
+            poses = upperLayerPoses,
+            isLeft = false,
+            targetPos = pTargetR,
+            weaponMat = mWeaponChar,
+            gripAlignWeight = 1f - swapCurve * 0.5f
+        )
+
+        // Solve Left Support Arm IK (Foregrip / Pump / Pistol Cup / 3-Stage Reload / Swap Drop) + Palm Alignment!
+        transformPoint(mWeaponChar, lGripX, lGripY, lGripZ, pTargetL)
+        var leftGripAlignW = 1f
         if (reloadProgress > 0.001f) {
-            // 3-Stage Reload Hand Choreography in Chest-local space -> Character space!
+            leftGripAlignW = 0.25f
             val chestM = B_SPINE_CHEST * 16
             when {
                 reloadProgress < 0.35f -> {
                     val t = smoothstep(reloadProgress / 0.35f)
-                    transformPoint(mWeaponChar, 0.03f, -0.14f, 0.06f, vTmp1)
+                    transformPoint(mWeaponChar, 0.028f, -0.14f, 0.055f, vTmp1)
                     lerpPoint(pTargetL, vTmp1, t, pTargetL)
                 }
                 reloadProgress < 0.72f -> {
                     val t = smoothstep((reloadProgress - 0.35f) / 0.37f)
                     val arc = sin(t * PI.toFloat())
-                    transformPoint(globalPoses, chestM, 0.11f, -0.24f, 0.25f, vTmp1) // Velikan front vest mag pouch!
-                    transformPoint(mWeaponChar, 0.02f, -0.11f, 0.08f, vTmp2) // magwell!
+                    transformPoint(upperLayerPoses, chestM, 0.11f, -0.24f, 0.25f, vTmp1)
+                    transformPoint(mWeaponChar, 0.02f, -0.11f, 0.075f, vTmp2)
                     lerpPoint(vTmp2, vTmp1, arc, pTargetL)
                 }
                 else -> {
                     val t = smoothstep((reloadProgress - 0.72f) / 0.28f)
                     val pull = sin(t * PI.toFloat())
-                    transformPoint(mWeaponChar, 0.035f, 0.035f, 0.06f - pull * 0.11f, vTmp1) // charging handle rack!
+                    transformPoint(mWeaponChar, 0.035f, 0.035f, 0.055f - pull * 0.11f, vTmp1)
                     lerpPoint(vTmp1, pTargetL, smoothstep((t - 0.45f) / 0.55f), pTargetL)
                 }
             }
         } else if (swapCurve > 0.02f) {
-            // During weapon swap, left hand drops naturally near waist/chest while right hand draws
-            transformPoint(globalPoses, B_SPINE_CHEST * 16, 0.24f, -0.22f, 0.24f, vTmp1)
+            leftGripAlignW = 1f - swapCurve
+            transformPoint(upperLayerPoses, B_SPINE_CHEST * 16, 0.24f, -0.22f, 0.24f, vTmp1)
             lerpPoint(pTargetL, vTmp1, swapCurve, pTargetL)
         }
-        solveAndApplyIkArm(isLeft = true, targetPos = pTargetL)
+        solveAndApplyIkArmWithGrip(
+            poses = upperLayerPoses,
+            isLeft = true,
+            targetPos = pTargetL,
+            weaponMat = mWeaponChar,
+            gripAlignWeight = leftGripAlignW
+        )
 
-        // 10. ANIMATIONTREE REAL FBX MOCAP BLENDING (JUMP & ROLL) + CONTINUOUS QUATERNION CROSSFADE!
-        val jumpW = smoothstep(jumpBlend)
-        if (jumpW > 0.005f && clipJump != null) {
-            clipJump.sample(jumpAnimTime, loop = false, outHipsDelta = mocapHips, outQuats = mocapQuats)
-            PoseBlender24B.buildGlobalPosesFromQuats(bindPos, mocapHips, mocapQuats, mocapPoses)
-            PoseBlender24B.blendMatrixPoses(globalPoses, mocapPoses, jumpW, globalPoses, blendScratchQ)
+        // Blend Layer 2 (Upper-Body Aim & Weapon Grip: Spine..Arms..Backpack) cleanly over Layer 1 Mocap!
+        // During Roll, upperGripWeight -> 0 so Velikan performs the pure full-body KinemIQ Dodge Roll!
+        // During Jump, upperGripWeight = 0.62 so Velikan keeps both hands gripping the firearm naturally in mid-air!
+        val upperGripWeight = ((1f - rollW) * (1f - jumpW * 0.38f) * (1f - hitW * 0.45f)).coerceIn(0f, 1f)
+        if (upperGripWeight > 0.005f) {
+            blendUpperBodyBones(
+                dstPose = globalPoses,
+                upperPose = upperLayerPoses,
+                spineWeight = upperGripWeight * 0.88f,
+                armWeight = upperGripWeight
+            )
         }
 
-        val rollW = smoothstep(rollBlend)
-        if (rollW > 0.005f && clipRoll != null) {
-            clipRoll.sample(rollAnimTime, loop = false, outHipsDelta = mocapHips, outQuats = mocapQuats)
-            PoseBlender24B.buildGlobalPosesFromQuats(bindPos, mocapHips, mocapQuats, mocapPoses)
-            PoseBlender24B.blendMatrixPoses(globalPoses, mocapPoses, rollW, globalPoses, blendScratchQ)
-        }
-
-        // Continuous Godot-Style AnimationTree Pose Smoother: eliminates ANY snap between Idle/Walk/Sprint/Crouch/Jump/Roll!
+        // Continuous Godot-Style AnimationTree Quaternion Pose Smoother (zero pop on ANY state transition!)
         if (!hasSmoothedPose) {
             System.arraycopy(globalPoses, 0, smoothedPoses, 0, BONE_COUNT * 16)
             hasSmoothedPose = true
         } else {
-            val isActionActive = jumpW > 0.05f || rollW > 0.05f
-            val blendSec = if (isActionActive) 0.042f else if (moveAmt > 0.5f) 0.058f else 0.088f
+            val blendSec = when {
+                rollW > 0.05f -> 0.032f
+                jumpW > 0.05f -> 0.038f
+                hitW > 0.05f -> 0.036f
+                moveAmt > 0.5f -> 0.054f
+                else -> 0.078f
+            }
             PoseBlender24B.smoothPoseExponential(smoothedPoses, globalPoses, dt, blendSec, blendScratchQ)
         }
 
-        // 11. BAKE ALL 24 SKINNING MATRICES FROM SMOOTHED POSE: Skin[i] = SmoothedPose[i] * Translate(-bindPos[i])
+        // Bake all 24 Skinning Matrices from Smoothed Pose: Skin[i] = SmoothedPose[i] * Translate(-bindPos[i])
         bakeSkinPaletteFrom(smoothedPoses)
 
-        // 12. RENDER FULL 141,313-TRIANGLE COD MW2 VELIKAN WITH 56 ORIGINAL LOSSLESS TEXTURES + PBR!
+        // Render Full 141,313-Triangle COD MW2 Velikan with 56 Original Textures + Wet Rain PBR!
         Matrix.setIdentityM(mRootWorld, 0)
         Matrix.translateM(mRootWorld, 0, x, y, z)
         Matrix.rotateM(mRootWorld, 0, bodyYawDeg, 0f, 1f, 0f)
@@ -405,33 +485,26 @@ class HeroSkeleton24B(
             hitFlash = hitFlash
         )
 
-        // 13. RENDER SOCKETED FIREARM (follows smooth chest/hand socket cleanly during Jump & Combat Roll!)
+        // Render Socketed Firearm (locked tightly to Velikan's smoothed chest/hand sockets!)
         pbrShader.bindEnvironment(env, cameraPos, lights, lightCount)
-        if (rollW > 0.02f || jumpW > 0.02f) {
-            // Re-anchor firearm to smoothed right hand during Roll/Jump so weapon tumbles naturally with Velikan!
-            val handFollow = maxOf(rollW, jumpW * 0.65f)
+        Matrix.setIdentityM(mTmpA, 0)
+        Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
+        Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
+        Matrix.rotateM(mTmpA, 0, wpPitch, 1f, 0f, 0f)
+        Matrix.rotateM(mTmpA, 0, wpRoll, 0f, 0f, 1f)
+        Matrix.multiplyMM(mWeaponChar, 0, smoothedPoses, B_SPINE_CHEST * 16, mTmpA, 0)
+
+        if (rollW > 0.02f) {
+            // During Dodge Roll, firearm follows the smoothed right hand cleanly!
             Matrix.setIdentityM(mTmpA, 0)
-            Matrix.translateM(mTmpA, 0, 0.0f, 0.04f, 0.09f)
-            Matrix.rotateM(mTmpA, 0, -25f, 1f, 0f, 0f)
+            Matrix.translateM(mTmpA, 0, 0.0f, 0.04f, 0.085f)
+            Matrix.rotateM(mTmpA, 0, -22f, 1f, 0f, 0f)
             Matrix.multiplyMM(mRollHandWeapon, 0, smoothedPoses, B_HAND_R * 16, mTmpA, 0)
-            // Also recompute normal chest-mounted weapon from smoothed chest pose
-            Matrix.setIdentityM(mTmpA, 0)
-            Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
-            Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
-            Matrix.rotateM(mTmpA, 0, wpPitch, 1f, 0f, 0f)
-            Matrix.rotateM(mTmpA, 0, wpRoll, 0f, 0f, 1f)
-            Matrix.multiplyMM(mWeaponChar, 0, smoothedPoses, B_SPINE_CHEST * 16, mTmpA, 0)
             for (k in 0 until 16) {
-                mWeaponChar[k] = mWeaponChar[k] + (mRollHandWeapon[k] - mWeaponChar[k]) * handFollow
+                mWeaponChar[k] = mWeaponChar[k] + (mRollHandWeapon[k] - mWeaponChar[k]) * rollW
             }
-        } else {
-            Matrix.setIdentityM(mTmpA, 0)
-            Matrix.translateM(mTmpA, 0, wpLocX, wpLocY, wpLocZ)
-            Matrix.rotateM(mTmpA, 0, wpYaw, 0f, 1f, 0f)
-            Matrix.rotateM(mTmpA, 0, wpPitch, 1f, 0f, 0f)
-            Matrix.rotateM(mTmpA, 0, wpRoll, 0f, 0f, 1f)
-            Matrix.multiplyMM(mWeaponChar, 0, smoothedPoses, B_SPINE_CHEST * 16, mTmpA, 0)
         }
+
         Matrix.multiplyMM(mWeaponWorld, 0, mRootWorld, 0, mWeaponChar, 0)
         Matrix.multiplyMM(mMvp, 0, vpMatrix, 0, mWeaponWorld, 0)
         pbrShader.drawMesh(
@@ -445,9 +518,8 @@ class HeroSkeleton24B(
     }
 
     /**
-     * Renders Continuous Skinned 1st-Person (FPS) Viewmodel:
-     * Rolled canvas jacket sleeves, flannel cuffs, weathered skin forearms, wristwatch,
-     * fingerless leather gloves & sculpted fingers deformed via GPU Skinning + Tangent-Space Normal Map!
+     * Renders Continuous Skinned 1st-Person (FPS) Viewmodel with calibrated two-handed weapon grip
+     * & wrist alignment (no Warzone tactical sprint!).
      */
     fun drawHeroFPS(
         weapon: WeaponType,
@@ -468,26 +540,27 @@ class HeroSkeleton24B(
         lightCount: Int,
         fpsProjMatrix: FloatArray
     ) {
-        val bobScale = (1f - adsBlend * 0.76f) * (1f - crouchBlend * 0.30f)
-        val bobX = cos(stridePhase) * 0.018f * speedRatio * bobScale
-        val bobY = abs(sin(stridePhase)) * 0.016f * speedRatio * bobScale
+        val reloadCurve = evaluateReloadEnvelope(reloadProgress)
+        val swapCurve = evaluateSwapEnvelope(weaponSwapProgress)
 
-        val breathFreq = 2.0f + breathTension * 2.3f
+        val bobScale = (1f - adsBlend * 0.76f) * (1f - crouchBlend * 0.30f)
+        val bobX = cos(stridePhase) * 0.017f * speedRatio * bobScale
+        val bobY = abs(sin(stridePhase)) * 0.015f * speedRatio * bobScale
+
+        val breathFreq = 2.0f + breathTension * 2.2f
         val swayY = sin(idleTime * breathFreq) * (0.0045f + breathTension * 0.004f) * (1f - adsBlend * 0.65f)
         val swayX = cos(idleTime * breathFreq * 0.5f) * 0.0025f * (1f - adsBlend * 0.65f)
 
         val turnLagScale = 1f - adsBlend * 0.62f
         val lagX = (-lookDeltaYaw * 0.00028f * turnLagScale).coerceIn(-0.045f, 0.045f)
         val lagY = (-lookDeltaPitch * 0.00024f * turnLagScale).coerceIn(-0.035f, 0.035f)
-        val lagRoll = (lookDeltaYaw * 0.045f * turnLagScale).coerceIn(-8f, 8f)
+        val lagRoll = (lookDeltaYaw * 0.042f * turnLagScale).coerceIn(-7.5f, 7.5f)
 
-        val reloadCurve = evaluateReloadEnvelope(reloadProgress)
-        val swapCurve = evaluateSwapEnvelope(weaponSwapProgress)
         val relaxedDrop = (1f - maxOf(combatAlertBlend, adsBlend)) * (1f - reloadCurve) * (1f - swapCurve)
         val boltJolt = if (reloadProgress > 0.72f) sin(((reloadProgress - 0.72f) / 0.28f) * PI.toFloat()) else 0f
 
         val hipX = 0.195f - crouchBlend * 0.022f
-        val hipY = -0.195f + crouchBlend * 0.012f - relaxedDrop * 0.055f
+        val hipY = -0.195f + crouchBlend * 0.012f - relaxedDrop * 0.052f
         val hipZ = -0.435f
         val adsX = 0.0f
         val adsY = if (weapon == WeaponType.PISTOL) -0.112f else -0.132f
@@ -495,35 +568,55 @@ class HeroSkeleton24B(
 
         val wx = lerp(hipX, adsX, adsBlend) + bobX + swayX + lagX + swapCurve * 0.09f
         val wy = lerp(hipY, adsY, adsBlend) - bobY + swayY + lagY - reloadCurve * 0.105f - swapCurve * 0.34f
-        val wz = lerp(hipZ, adsZ, adsBlend) + recoilKick * 0.075f + boltJolt * 0.024f + swapCurve * 0.10f
-        val crouchCantRoll = crouchBlend * 9.0f * (1f - adsBlend * 0.8f)
+        val wz = lerp(hipZ, adsZ, adsBlend) + recoilKick * 0.072f + boltJolt * 0.024f + swapCurve * 0.10f
+        val crouchCantRoll = crouchBlend * 8.5f * (1f - adsBlend * 0.8f)
 
-        // Firearm View-Space Matrix (camera looks down -Z, firearm mesh points along +Z so rotate 180 deg Y)
+        val fpsYaw = 180f - relaxedDrop * 11f
+        val fpsPitch = -recoilKick * 9.2f - reloadCurve * 17f + relaxedDrop * 13f + swapCurve * 42f
+        val fpsRoll = reloadCurve * 34f + crouchCantRoll + lagRoll - swapCurve * 24f
+
         Matrix.setIdentityM(mWeaponChar, 0)
         Matrix.translateM(mWeaponChar, 0, wx, wy, wz)
-        Matrix.rotateM(mWeaponChar, 0, 180f - relaxedDrop * 12f, 0f, 1f, 0f)
-        Matrix.rotateM(mWeaponChar, 0, -recoilKick * 9.5f - reloadCurve * 17f + relaxedDrop * 14f + swapCurve * 42f, 1f, 0f, 0f)
-        Matrix.rotateM(mWeaponChar, 0, reloadCurve * 34f + crouchCantRoll + lagRoll - swapCurve * 24f, 0f, 0f, 1f)
+        Matrix.rotateM(mWeaponChar, 0, fpsYaw, 0f, 1f, 0f)
+        Matrix.rotateM(mWeaponChar, 0, fpsPitch, 1f, 0f, 0f)
+        Matrix.rotateM(mWeaponChar, 0, fpsRoll, 0f, 0f, 1f)
 
-        // Reset unused bones to identity
         for (b in 0 until BONE_COUNT) setBoneIdentity(b)
 
-        // Solve View-Space 2-Bone Arm IK for Velikan's Real Right FPS Arm & Armored Glove!
+        // Calibrated Per-Weapon FPS Grip Sockets matched to .obj bounds!
+        val rGripX: Float; val rGripY: Float; val rGripZ: Float
+        var lOffX: Float; var lOffY: Float; var lOffZ: Float
+        when (weapon) {
+            WeaponType.ASSAULT_RIFLE -> {
+                rGripX = -0.012f; rGripY = -0.072f; rGripZ = -0.092f
+                lOffX = 0.032f; lOffY = -0.036f; lOffZ = 0.260f
+            }
+            WeaponType.SHOTGUN -> {
+                rGripX = -0.012f; rGripY = -0.056f; rGripZ = -0.110f
+                lOffX = 0.032f; lOffY = -0.038f; lOffZ = 0.255f
+            }
+            WeaponType.PISTOL -> {
+                rGripX = -0.010f; rGripY = -0.068f; rGripZ = 0.005f
+                lOffX = 0.024f; lOffY = -0.072f; lOffZ = 0.034f
+            }
+        }
+
+        // Right FPS Trigger Arm & Armored Glove aligned onto Pistol Grip!
         val rShX = 0.31f; val rShY = -0.39f; val rShZ = 0.12f
-        transformPoint(mWeaponChar, -0.02f, -0.062f, -0.078f, pTargetR)
+        transformPoint(mWeaponChar, rGripX, rGripY, rGripZ, pTargetR)
         solveFpsArmBones(
             isLeft = false,
             shX = rShX, shY = rShY, shZ = rShZ,
             handX = pTargetR[0], handY = pTargetR[1], handZ = pTargetR[2],
-            poleX = 0.55f, poleY = -0.75f, poleZ = -0.20f
+            poleX = 0.55f, poleY = -0.75f, poleZ = -0.20f,
+            weaponMat = mWeaponChar,
+            gripAlignW = 0.78f
         )
 
-        // Solve View-Space 2-Bone Arm IK for Velikan's Real Left FPS Arm (foregrip + 3-stage reload!)
-        val foreZ = if (weapon == WeaponType.PISTOL) -0.01f else 0.24f
-        var lOffX = 0.042f
-        var lOffY = -0.052f
-        var lOffZ = foreZ
+        // Left FPS Support Arm (Foregrip / Pump / Pistol Support / Reload Choreography)
+        var leftAlignW = 0.78f
         if (reloadProgress > 0.001f) {
+            leftAlignW = 0.20f
             when {
                 reloadProgress < 0.35f -> {
                     val t = smoothstep(reloadProgress / 0.35f)
@@ -550,7 +643,9 @@ class HeroSkeleton24B(
             isLeft = true,
             shX = lShX, shY = lShY, shZ = lShZ,
             handX = pTargetL[0], handY = pTargetL[1], handZ = pTargetL[2],
-            poleX = -0.58f, poleY = -0.72f, poleZ = -0.22f
+            poleX = -0.58f, poleY = -0.72f, poleZ = -0.22f,
+            weaponMat = mWeaponChar,
+            gripAlignW = leftAlignW
         )
 
         bakeSkinPalette()
@@ -567,7 +662,7 @@ class HeroSkeleton24B(
             hitFlashOverride = 0f
         )
 
-        // 2. Draw Real COD MW2 Velikan Extracted FPS Arms & Tactical Gloves (17,872 tris + Original Textures!)
+        // 2. Draw Real COD MW2 Velikan Extracted FPS Arms & Tactical Gloves
         skinnedShader.drawVelikanHero(
             mesh = fpsArmsMesh,
             textures = textures,
@@ -584,180 +679,122 @@ class HeroSkeleton24B(
     }
 
     // =========================================================================
-    // ANALYTIC 2-BONE IK SOLVERS WITH EXACT ORTHONORMAL BASIS ALIGNMENT
+    // MOCAP SAMPLING & UPPER-BODY LAYER BLENDING HELPERS
     // =========================================================================
 
-    /**
-     * 100% The Last of Us Athletic Distance-Matched 2-Bone Leg IK:
-     * - [0, PI): SWING PHASE — High asymmetric knee drive (up to 29cm boot clearance in sprint ->
-     *   deep 80-95 deg knee flexion!), decisive forward reach IN FRONT of pelvis (+0.28..+0.46m),
-     *   dorsiflexed heel-strike preparation, and lateral clearance arc during strafing!
-     * - [PI, 2*PI): STANCE PHASE — Linear ground-locked backward sweep whose length matches
-     *   BioRuinWorld's exact distance integration (0.000mm sliding at every speed & direction!),
-     *   flat mid-stance, and dynamic toe-off heel peel with counter-flexed Toe-Box!
-     * - Idle Combat Stance, Turn-in-Place Foot Shuffle, and Braking Plant-Step built in seamlessly!
-     */
-    private fun solveAndApplyTlouAthleticLeg(
-        isLeft: Boolean,
-        phase: Float,
-        nf: Float,
-        nr: Float,
-        moveAmt: Float,
-        strideActive: Float,
-        sprintAmt: Float,
-        crouchBlend: Float,
-        brakePlantBlend: Float,
-        turnPivotPulse: Float
+    private fun sampleOrIdentity(
+        clip: SkinnedAnimClip?,
+        timeSec: Float,
+        loop: Boolean,
+        outHips: FloatArray,
+        outQuats: FloatArray
     ) {
-        val bThigh = if (isLeft) B_THIGH_L else B_THIGH_R
-        val bShin = if (isLeft) B_SHIN_L else B_SHIN_R
-        val bFoot = if (isLeft) B_FOOT_L else B_FOOT_R
-        val bToe = if (isLeft) B_TOE_L else B_TOE_R
-        val sgn = if (isLeft) 1f else -1f
-
-        // Compute exact animated Hip joint position from Pelvis GlobalPose
-        val relHipX = bindPos[bThigh * 3] - bindPos[B_PELVIS * 3]
-        val relHipY = bindPos[bThigh * 3 + 1] - bindPos[B_PELVIS * 3 + 1]
-        val relHipZ = bindPos[bThigh * 3 + 2] - bindPos[B_PELVIS * 3 + 2]
-        transformPoint(globalPoses, B_PELVIS * 16, relHipX, relHipY, relHipZ, pHip)
-
-        // Normalize phase cleanly into [0, 1) cycle fraction
-        val twoPi = 2f * PI.toFloat()
-        var pNorm = (phase % twoPi) / twoPi
-        if (pNorm < 0f) pNorm += 1f
-
-        // DYNAMIC BIOMECHANICAL DUTY CYCLE:
-        // - Walk (sprintAmt=0): 54% stance / 46% swing (grounded natural walk, crisp 20cm clearance)
-        // - Sprint (sprintAmt=1): 38% stance / 62% swing -> REAL 24% DOUBLE-AERIAL FLIGHT PHASE!
-        //   Both feet genuinely leave the asphalt between strides — ZERO glued-to-floor feel!
-        val stanceFrac = lerp(0.54f, 0.38f, sprintAmt)
-        val swingFrac = 1f - stanceFrac
-
-        // Anatomical stride reach kept comfortably inside maxReach so knees NEVER snap/lock straight!
-        val strideAmp = (0.25f + moveAmt * 0.14f) * (1f - crouchBlend * 0.22f) * strideActive
-        val strafeAmp = (0.19f + moveAmt * 0.09f) * (1f - crouchBlend * 0.20f) * strideActive
-
-        // Staggered tactical combat stance when standing/crouching idle
-        val stanceW = 0.118f + crouchBlend * 0.044f + brakePlantBlend * 0.025f
-        val stanceX = sgn * stanceW
-        val stanceZ = (if (isLeft) 0.095f else -0.090f) * (1f + crouchBlend * 0.65f)
-
-        val along: Float
-        val footLiftY: Float
-        val anklePitchDeg: Float
-        val toeBendDeg: Float
-        val swingOutX: Float
-
-        if (pNorm < swingFrac) {
-            // === SWING + AERIAL FLIGHT PHASE [0, swingFrac): High Butt-Kick & Knee Drive! ===
-            val u = (pNorm / swingFrac).coerceIn(0f, 1f)
-
-            // Natural S-curve with fast forward knee whip in mid-swing -> reaches cleanly IN FRONT of hip!
-            val swingEase = smoothstep(u) * 0.60f + sin(u * PI.toFloat() * 0.5f) * 0.40f
-            along = lerp(-1f, 1f, swingEase)
-
-            // High asymmetric heel-to-glute lift (peaks early at u ~ 0.38 -> deep 95-108° knee bend!)
-            val liftCurve = sin(Math.pow(u.toDouble(), 0.72).toFloat() * PI.toFloat())
-            val runLift = (0.195f + sprintAmt * 0.215f) * (1f - crouchBlend * 0.25f) * strideActive
-            val pivotLift = turnPivotPulse * 0.105f * (1f - strideActive)
-            footLiftY = liftCurve * maxOf(runLift, pivotLift)
-
-            // Explosive push-off toe point (+32°) -> relaxed mid-air tuck -> athletic forefoot/heel touchdown (-18°)
-            val swingPitch = lerp(32f, -18f, smoothstep(u)) * strideActive
-            val pivotPitch = sin(u * PI.toFloat()) * 12f * turnPivotPulse * (1f - strideActive)
-            anklePitchDeg = swingPitch + pivotPitch
-            toeBendDeg = lerp(-26f, 8f, smoothstep(u)) * strideActive
-
-            // Lateral swing clearance prevents ankle crossover during strafing
-            swingOutX = sgn * sin(u * PI.toFloat()) * abs(nr) * 0.062f * strideActive
+        if (clip != null) {
+            clip.sample(timeSec, loop, outHips, outQuats)
         } else {
-            // === PLANTED STANCE PHASE [swingFrac, 1): Ground-Locked 0.000mm Slide Push-Off! ===
-            val u = ((pNorm - swingFrac) / stanceFrac).coerceIn(0f, 1f)
-            // Strictly linear backward sweep (+1 -> -1) matching BioRuinWorld's distance integration 1:1!
-            along = 1f - 2f * u
-
-            // Crisp early heel-peel during final 38% of stance propelling body into next aerial flight!
-            val peelT = smoothstep(((u - 0.62f) / 0.38f).coerceIn(0f, 1f)) * strideActive
-            val crouchRearHeel = if (!isLeft && crouchBlend > 0.15f && strideActive < 0.15f) {
-                crouchBlend * 0.82f * (1f - strideActive)
-            } else 0f
-            val totalPeel = maxOf(peelT, crouchRearHeel)
-
-            footLiftY = totalPeel * (0.068f + sprintAmt * 0.026f)
-
-            val strikeRoll = if (u < 0.18f) lerp(-17f, 0f, u / 0.18f) * strideActive else 0f
-            anklePitchDeg = strikeRoll + totalPeel * 31f
-            toeBendDeg = if (totalPeel > 0.01f) -totalPeel * 28f else 0f
-            swingOutX = 0f
+            outHips[0] = 0f; outHips[1] = 0f; outHips[2] = 0f
+            for (b in 0 until BONE_COUNT) {
+                val o = b * 4
+                outQuats[o] = 0f; outQuats[o + 1] = 0f; outQuats[o + 2] = 0f; outQuats[o + 3] = 1f
+            }
         }
-
-        // Braking Plant-Step overlay: lead left boot braces forward with heel-dig, right anchors back!
-        val brakeZ = if (isLeft) brakePlantBlend * 0.155f else -brakePlantBlend * 0.075f
-        val brakeAnklePitch = if (isLeft) -12f * brakePlantBlend else 8f * brakePlantBlend
-        val brakeToeBend = if (isLeft) 6f * brakePlantBlend else -7f * brakePlantBlend
-
-        // Combine directional 8-way trajectory (Remember: +X = Left, -X = Right, so right strafe nr > 0 moves along -X!)
-        val idleBlend = 1f - strideActive * 0.72f
-        val localAnkleX = stanceX + along * (-nr) * strafeAmp + swingOutX
-        val localAnkleZ = stanceZ * idleBlend + along * nf * strideAmp + brakeZ
-        val restAnkleY = bindPos[bFoot * 3 + 1]
-
-        pAnkle[0] = localAnkleX
-        pAnkle[1] = restAnkleY + footLiftY
-        pAnkle[2] = localAnkleZ
-
-        // Anatomical Knee Pole Vector: forward (+Z), slight outward cant, tracks strafe cleanly!
-        pPole[0] = sgn * (0.20f + crouchBlend * 0.24f) - nr * 0.18f * strideActive
-        pPole[1] = 0.0f
-        pPole[2] = 1.0f
-
-        solveTwoBonePosition3D(
-            root = pHip,
-            target = pAnkle,
-            poleDir = pPole,
-            len1 = bindSegmentLen[bThigh],
-            len2 = bindSegmentLen[bShin],
-            outMid = pKnee,
-            outEnd = pAnkle
-        )
-
-        // Exact orthonormal alignment to Thigh & Shin (zero knee/hip twist artifacts!)
-        setAlignedBoneGlobal(bThigh, pHip, pKnee, pPole[0], pPole[1], pPole[2])
-        setAlignedBoneGlobal(bShin, pKnee, pAnkle, pPole[0], pPole[1], pPole[2])
-
-        // Natural boot heading: slight athletic toe-out, turns into strafe & braking brace!
-        val footYawOut = sgn * (5.0f + crouchBlend * 6.5f) - nr * 14f * strideActive +
-            (if (isLeft) brakePlantBlend * 10f else -brakePlantBlend * 6f)
-        val finalAnklePitch = (anklePitchDeg + brakeAnklePitch).coerceIn(-24f, 34f)
-        val finalToeBend = (toeBendDeg + brakeToeBend).coerceIn(-30f, 16f)
-
-        Matrix.setIdentityM(mTmpA, 0)
-        Matrix.translateM(mTmpA, 0, pAnkle[0], pAnkle[1], pAnkle[2])
-        Matrix.rotateM(mTmpA, 0, footYawOut, 0f, 1f, 0f)
-        Matrix.rotateM(mTmpA, 0, finalAnklePitch, 1f, 0f, 0f)
-        writeGlobalBone(bFoot, mTmpA)
-
-        // Articulated Toe-Box (Bone 18 / 22): stays flat on asphalt during heel-peel & crouch!
-        setChildBoneEuler(bToe, bFoot, finalToeBend, 0f, 0f)
     }
 
-    private fun solveAndApplyIkArm(isLeft: Boolean, targetPos: FloatArray) {
+    private fun sampleNormalized(
+        clip: SkinnedAnimClip?,
+        cycleFrac: Float,
+        outHips: FloatArray,
+        outQuats: FloatArray
+    ) {
+        if (clip != null) {
+            clip.sample(cycleFrac * clip.durationSec, loop = true, outHips, outQuats)
+        } else {
+            sampleOrIdentity(null, 0f, true, outHips, outQuats)
+        }
+    }
+
+    /**
+     * Blends Layer-2 Upper-Body Aiming & Two-Handed Weapon Grip bones over Layer-1 Full-Body Mocap
+     * using shortest-path quaternion NLERP per bone (legs & pelvis stay 100% pure FBX mocap!).
+     */
+    private fun blendUpperBodyBones(
+        dstPose: FloatArray,
+        upperPose: FloatArray,
+        spineWeight: Float,
+        armWeight: Float
+    ) {
+        blendSingleBone(dstPose, upperPose, B_SPINE_LOWER, spineWeight * 0.72f)
+        blendSingleBone(dstPose, upperPose, B_SPINE_MID, spineWeight * 0.88f)
+        blendSingleBone(dstPose, upperPose, B_SPINE_CHEST, spineWeight)
+        blendSingleBone(dstPose, upperPose, B_NECK, spineWeight)
+        blendSingleBone(dstPose, upperPose, B_HEAD, spineWeight)
+        blendSingleBone(dstPose, upperPose, B_BACKPACK, spineWeight)
+
+        blendSingleBone(dstPose, upperPose, B_CLAVICLE_L, armWeight)
+        blendSingleBone(dstPose, upperPose, B_UPPER_ARM_L, armWeight)
+        blendSingleBone(dstPose, upperPose, B_FOREARM_L, armWeight)
+        blendSingleBone(dstPose, upperPose, B_HAND_L, armWeight)
+
+        blendSingleBone(dstPose, upperPose, B_CLAVICLE_R, armWeight)
+        blendSingleBone(dstPose, upperPose, B_UPPER_ARM_R, armWeight)
+        blendSingleBone(dstPose, upperPose, B_FOREARM_R, armWeight)
+        blendSingleBone(dstPose, upperPose, B_HAND_R, armWeight)
+    }
+
+    private fun blendSingleBone(dstPose: FloatArray, srcPose: FloatArray, boneIdx: Int, w: Float) {
+        val alpha = w.coerceIn(0f, 1f)
+        if (alpha <= 0.001f) return
+        val o = boneIdx * 16
+        if (alpha >= 0.999f) {
+            System.arraycopy(srcPose, o, dstPose, o, 16)
+            return
+        }
+        PoseBlender24B.mat4ToQuat(dstPose, o, blendScratchQ, 0)
+        PoseBlender24B.mat4ToQuat(srcPose, o, blendScratchQ, 4)
+        val x0 = blendScratchQ[0]; val y0 = blendScratchQ[1]; val z0 = blendScratchQ[2]; val w0 = blendScratchQ[3]
+        var x1 = blendScratchQ[4]; var y1 = blendScratchQ[5]; var z1 = blendScratchQ[6]; var w1 = blendScratchQ[7]
+        if (x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1 < 0f) {
+            x1 = -x1; y1 = -y1; z1 = -z1; w1 = -w1
+        }
+        val rx = x0 + (x1 - x0) * alpha
+        val ry = y0 + (y1 - y0) * alpha
+        val rz = z0 + (z1 - z0) * alpha
+        val rw = w0 + (w1 - w0) * alpha
+        val inv = 1f / sqrt(rx * rx + ry * ry + rz * rz + rw * rw).coerceAtLeast(1e-6f)
+        blendScratchQ[0] = rx * inv; blendScratchQ[1] = ry * inv; blendScratchQ[2] = rz * inv; blendScratchQ[3] = rw * inv
+        PoseBlender24B.quatToMat4(blendScratchQ, 0, dstPose, o)
+        dstPose[o + 12] = dstPose[o + 12] + (srcPose[o + 12] - dstPose[o + 12]) * alpha
+        dstPose[o + 13] = dstPose[o + 13] + (srcPose[o + 13] - dstPose[o + 13]) * alpha
+        dstPose[o + 14] = dstPose[o + 14] + (srcPose[o + 14] - dstPose[o + 14]) * alpha
+        dstPose[o + 15] = 1f
+    }
+
+    // =========================================================================
+    // ANALYTIC 2-BONE ARM IK + CALIBRATED WRIST / PALM WEAPON GRIP ALIGNMENT
+    // =========================================================================
+
+    private fun solveAndApplyIkArmWithGrip(
+        poses: FloatArray,
+        isLeft: Boolean,
+        targetPos: FloatArray,
+        weaponMat: FloatArray,
+        gripAlignWeight: Float
+    ) {
         val bClav = if (isLeft) B_CLAVICLE_L else B_CLAVICLE_R
         val bUpper = if (isLeft) B_UPPER_ARM_L else B_UPPER_ARM_R
         val bFore = if (isLeft) B_FOREARM_L else B_FOREARM_R
         val bHand = if (isLeft) B_HAND_L else B_HAND_R
         val sgn = if (isLeft) 1f else -1f
 
-        // Compute animated Shoulder joint position from Clavicle GlobalPose!
         val relX = bindPos[bUpper * 3] - bindPos[bClav * 3]
         val relY = bindPos[bUpper * 3 + 1] - bindPos[bClav * 3 + 1]
         val relZ = bindPos[bUpper * 3 + 2] - bindPos[bClav * 3 + 2]
-        transformPoint(globalPoses, bClav * 16, relX, relY, relZ, pShoulder)
+        transformPoint(poses, bClav * 16, relX, relY, relZ, pShoulder)
 
-        // Natural anatomical Elbow Pole Vector: outward (sgn * 0.65), slightly downward (-0.45) & rear (-0.65)
-        pPole[0] = sgn * 0.62f
-        pPole[1] = -0.45f
-        pPole[2] = -0.68f
+        // Anatomical tactical elbow tuck: right elbow tucked slightly inward/down, left elbow supports under barrel!
+        pPole[0] = if (isLeft) 0.56f else -0.58f
+        pPole[1] = if (isLeft) -0.58f else -0.52f
+        pPole[2] = -0.62f
 
         pHand[0] = targetPos[0]; pHand[1] = targetPos[1]; pHand[2] = targetPos[2]
         solveTwoBonePosition3D(
@@ -770,21 +807,32 @@ class HeroSkeleton24B(
             outEnd = pHand
         )
 
-        setAlignedBoneGlobal(bUpper, pShoulder, pElbow, pPole[0], pPole[1], pPole[2])
-        setAlignedBoneGlobal(bFore, pElbow, pHand, pPole[0], pPole[1], pPole[2])
+        setAlignedBoneGlobalOn(poses, bUpper, pShoulder, pElbow, pPole[0], pPole[1], pPole[2])
+        setAlignedBoneGlobalOn(poses, bFore, pElbow, pHand, pPole[0], pPole[1], pPole[2])
 
-        // Hand inherits Forearm alignment smoothly at wrist position (zero wrist kink!)
-        System.arraycopy(globalPoses, bFore * 16, globalPoses, bHand * 16, 16)
-        globalPoses[bHand * 16 + 12] = pHand[0]
-        globalPoses[bHand * 16 + 13] = pHand[1]
-        globalPoses[bHand * 16 + 14] = pHand[2]
+        // Start Hand at Forearm basis, then smoothly orient Wrist & Palm cleanly onto the firearm's barrel/grip axes!
+        System.arraycopy(poses, bFore * 16, poses, bHand * 16, 16)
+        poses[bHand * 16 + 12] = pHand[0]
+        poses[bHand * 16 + 13] = pHand[1]
+        poses[bHand * 16 + 14] = pHand[2]
+
+        alignHandWristToWeapon(
+            poses = poses,
+            bHand = bHand,
+            isLeft = isLeft,
+            wristPos = pHand,
+            weaponMat = weaponMat,
+            alignWeight = (gripAlignWeight * 0.78f).coerceIn(0f, 0.85f)
+        )
     }
 
     private fun solveFpsArmBones(
         isLeft: Boolean,
         shX: Float, shY: Float, shZ: Float,
         handX: Float, handY: Float, handZ: Float,
-        poleX: Float, poleY: Float, poleZ: Float
+        poleX: Float, poleY: Float, poleZ: Float,
+        weaponMat: FloatArray,
+        gripAlignW: Float
     ) {
         val bUpper = if (isLeft) B_UPPER_ARM_L else B_UPPER_ARM_R
         val bFore = if (isLeft) B_FOREARM_L else B_FOREARM_R
@@ -804,19 +852,107 @@ class HeroSkeleton24B(
             outEnd = pHand
         )
 
-        setAlignedBoneGlobal(bUpper, pShoulder, pElbow, poleX, poleY, poleZ)
-        setAlignedBoneGlobal(bFore, pElbow, pHand, poleX, poleY, poleZ)
+        setAlignedBoneGlobalOn(globalPoses, bUpper, pShoulder, pElbow, poleX, poleY, poleZ)
+        setAlignedBoneGlobalOn(globalPoses, bFore, pElbow, pHand, poleX, poleY, poleZ)
         System.arraycopy(globalPoses, bFore * 16, globalPoses, bHand * 16, 16)
         globalPoses[bHand * 16 + 12] = pHand[0]
         globalPoses[bHand * 16 + 13] = pHand[1]
         globalPoses[bHand * 16 + 14] = pHand[2]
+
+        alignHandWristToWeapon(
+            poses = globalPoses,
+            bHand = bHand,
+            isLeft = isLeft,
+            wristPos = pHand,
+            weaponMat = weaponMat,
+            alignWeight = gripAlignW
+        )
     }
 
     /**
-     * Exact Analytic 3D Two-Bone IK Solver (Law of Cosines + Orthogonalized Pole Plane).
-     * Given root, target, pole direction, and segment lengths len1/len2, solves exact 3D mid-joint
-     * (knee or elbow) and clamped end-joint positions with ZERO heap allocations!
+     * Rotates the hand/wrist bone (B_HAND_R or B_HAND_L) smoothly onto the weapon's barrel (+Z)
+     * and up (+Y) basis so the right palm wraps the pistol grip cleanly and the left palm cups
+     * underneath the handguard/pump with zero awkward wrist bending!
      */
+    private fun alignHandWristToWeapon(
+        poses: FloatArray,
+        bHand: Int,
+        isLeft: Boolean,
+        wristPos: FloatArray,
+        weaponMat: FloatArray,
+        alignWeight: Float
+    ) {
+        if (alignWeight <= 0.01f) return
+        // Extract Weapon World Basis: X=Right, Y=Up, Z=Barrel Forward
+        val wxX = weaponMat[0]; val wxY = weaponMat[1]; val wxZ = weaponMat[2]
+        val wyX = weaponMat[4]; val wyY = weaponMat[5]; val wyZ = weaponMat[6]
+        val wzX = weaponMat[8]; val wzY = weaponMat[9]; val wzZ = weaponMat[10]
+
+        // Target finger-pointing direction (along barrel, slightly angled inward for ergonomic rifle/pistol grip)
+        val alongX: Float; val alongY: Float; val alongZ: Float
+        val poleX: Float; val poleY: Float; val poleZ: Float
+        if (!isLeft) {
+            // Right Trigger Hand: fingers wrap around pistol grip pointing along barrel (+Z) & slight down (-0.18 Y)
+            val dx = wzX * 0.96f - wyX * 0.22f + wxX * 0.14f
+            val dy = wzY * 0.96f - wyY * 0.22f + wxY * 0.14f
+            val dz = wzZ * 0.96f - wyZ * 0.22f + wxZ * 0.14f
+            val inv = 1f / sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5f)
+            alongX = dx * inv; alongY = dy * inv; alongZ = dz * inv
+            // Pole points outward-down (-X, -Y) so thumb sits naturally on top of receiver/grip!
+            poleX = -wxX * 0.75f - wyX * 0.65f
+            poleY = -wxY * 0.75f - wyY * 0.65f
+            poleZ = -wxZ * 0.75f - wyZ * 0.65f
+        } else {
+            // Left Support Hand: palm cradles beneath handguard/pump (+Z barrel, angled slightly across +X & upward +Y)
+            val dx = wzX * 0.82f - wxX * 0.50f + wyX * 0.26f
+            val dy = wzY * 0.82f - wxY * 0.50f + wyY * 0.26f
+            val dz = wzZ * 0.82f - wxZ * 0.50f + wyZ * 0.26f
+            val inv = 1f / sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-5f)
+            alongX = dx * inv; alongY = dy * inv; alongZ = dz * inv
+            // Pole points downward-left so palm opens upward to support the forend!
+            poleX = wxX * 0.55f - wyX * 0.84f
+            poleY = wxY * 0.55f - wyY * 0.84f
+            poleZ = wxZ * 0.55f - wyZ * 0.84f
+        }
+
+        buildOrthonormalFrame(alongX, alongY, alongZ, poleX, poleY, poleZ, mat3Target)
+        val bindF = bindSegmentFrames[bHand]
+        for (c in 0 until 3) {
+            for (r in 0 until 3) {
+                mHandTarget[c * 4 + r] =
+                    mat3Target[0 * 3 + r] * bindF[0 * 3 + c] +
+                    mat3Target[1 * 3 + r] * bindF[1 * 3 + c] +
+                    mat3Target[2 * 3 + r] * bindF[2 * 3 + c]
+            }
+            mHandTarget[c * 4 + 3] = 0f
+        }
+        mHandTarget[12] = wristPos[0]
+        mHandTarget[13] = wristPos[1]
+        mHandTarget[14] = wristPos[2]
+        mHandTarget[15] = 1f
+
+        // Smoothly NLERP hand rotation from Forearm alignment -> Weapon Grip alignment (zero wrist twist!)
+        val o = bHand * 16
+        PoseBlender24B.mat4ToQuat(poses, o, blendScratchQ, 0)
+        PoseBlender24B.mat4ToQuat(mHandTarget, 0, blendScratchQ, 4)
+        val x0 = blendScratchQ[0]; val y0 = blendScratchQ[1]; val z0 = blendScratchQ[2]; val w0 = blendScratchQ[3]
+        var x1 = blendScratchQ[4]; var y1 = blendScratchQ[5]; var z1 = blendScratchQ[6]; var w1 = blendScratchQ[7]
+        if (x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1 < 0f) {
+            x1 = -x1; y1 = -y1; z1 = -z1; w1 = -w1
+        }
+        val rx = x0 + (x1 - x0) * alignWeight
+        val ry = y0 + (y1 - y0) * alignWeight
+        val rz = z0 + (z1 - z0) * alignWeight
+        val rw = w0 + (w1 - w0) * alignWeight
+        val inv = 1f / sqrt(rx * rx + ry * ry + rz * rz + rw * rw).coerceAtLeast(1e-6f)
+        blendScratchQ[0] = rx * inv; blendScratchQ[1] = ry * inv; blendScratchQ[2] = rz * inv; blendScratchQ[3] = rw * inv
+        PoseBlender24B.quatToMat4(blendScratchQ, 0, poses, o)
+        poses[o + 12] = wristPos[0]
+        poses[o + 13] = wristPos[1]
+        poses[o + 14] = wristPos[2]
+        poses[o + 15] = 1f
+    }
+
     private fun solveTwoBonePosition3D(
         root: FloatArray,
         target: FloatArray,
@@ -826,9 +962,9 @@ class HeroSkeleton24B(
         outMid: FloatArray,
         outEnd: FloatArray
     ) {
-        var dx = target[0] - root[0]
-        var dy = target[1] - root[1]
-        var dz = target[2] - root[2]
+        val dx = target[0] - root[0]
+        val dy = target[1] - root[1]
+        val dz = target[2] - root[2]
         val rawDist = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
         val maxReach = (len1 + len2) * 0.992f
         val minReach = abs(len1 - len2) + 0.04f
@@ -838,17 +974,14 @@ class HeroSkeleton24B(
         val dirY = dy / rawDist
         val dirZ = dz / rawDist
 
-        // Clamp reachable end-effector cleanly
         outEnd[0] = root[0] + dirX * dist
         outEnd[1] = root[1] + dirY * dist
         outEnd[2] = root[2] + dirZ * dist
 
-        // Law of cosines: projection along root->target and perpendicular bend height toward pole!
         val cosAngle = ((len1 * len1 + dist * dist - len2 * len2) / (2f * len1 * dist)).coerceIn(-0.998f, 0.998f)
         val along = len1 * cosAngle
         val perp = len1 * sqrt((1f - cosAngle * cosAngle).coerceAtLeast(0f))
 
-        // Orthogonalize pole vector against dir
         val dotPD = poleDir[0] * dirX + poleDir[1] * dirY + poleDir[2] * dirZ
         var px = poleDir[0] - dirX * dotPD
         var py = poleDir[1] - dirY * dotPD
@@ -865,11 +998,8 @@ class HeroSkeleton24B(
         outMid[2] = root[2] + dirZ * along + pz * perp
     }
 
-    /**
-     * Constructs an exact proper rotation matrix R = TargetBasis * transpose(BindBasis)
-     * so the skinned limb mesh aligns sub-millimeter-exact from startPos -> endPos with zero twist collapse!
-     */
-    private fun setAlignedBoneGlobal(
+    private fun setAlignedBoneGlobalOn(
+        poses: FloatArray,
         boneIdx: Int,
         startPos: FloatArray,
         endPos: FloatArray,
@@ -885,42 +1015,36 @@ class HeroSkeleton24B(
         buildOrthonormalFrame(dx / len, dy / len, dz / len, poleX, poleY, poleZ, mat3Target)
         val bindF = bindSegmentFrames[boneIdx]
 
-        // Column-major 3x3 multiply: R = mat3Target * transpose(bindF)
-        // Entry (row r, col c) of R = sum_k mat3Target[k*3 + r] * bindF[k*3 + c]
         val off = boneIdx * 16
         for (c in 0 until 3) {
             for (r in 0 until 3) {
-                globalPoses[off + c * 4 + r] =
+                poses[off + c * 4 + r] =
                     mat3Target[0 * 3 + r] * bindF[0 * 3 + c] +
                     mat3Target[1 * 3 + r] * bindF[1 * 3 + c] +
                     mat3Target[2 * 3 + r] * bindF[2 * 3 + c]
             }
-            globalPoses[off + c * 4 + 3] = 0f
+            poses[off + c * 4 + 3] = 0f
         }
-        globalPoses[off + 12] = startPos[0]
-        globalPoses[off + 13] = startPos[1]
-        globalPoses[off + 14] = startPos[2]
-        globalPoses[off + 15] = 1f
+        poses[off + 12] = startPos[0]
+        poses[off + 13] = startPos[1]
+        poses[off + 14] = startPos[2]
+        poses[off + 15] = 1f
     }
 
-    /** Builds a right-handed 3x3 orthonormal basis [Col0=Right, Col1=Along, Col2=PoleFwd] in column-major order. */
     private fun buildOrthonormalFrame(
         ax: Float, ay: Float, az: Float,
         px: Float, py: Float, pz: Float,
         outMat3: FloatArray
     ) {
-        // Right = normalize(cross(Along, Pole))
         var rx = ay * pz - az * py
         var ry = az * px - ax * pz
         var rz = ax * py - ay * px
         var rLen = sqrt(rx * rx + ry * ry + rz * rz)
         if (rLen < 1e-4f) {
-            // Fallback orthogonal hint
             rx = ay * 0f - az * 1f; ry = az * 0f - ax * 0f; rz = ax * 1f - ay * 0f
             rLen = sqrt(rx * rx + ry * ry + rz * rz).coerceAtLeast(1e-4f)
         }
         rx /= rLen; ry /= rLen; rz /= rLen
-        // PoleFwd = cross(Right, Along)
         val fx = ry * az - rz * ay
         val fy = rz * ax - rx * az
         val fz = rx * ay - ry * ax
@@ -938,11 +1062,14 @@ class HeroSkeleton24B(
         globalPoses[o + 14] = bindPos[boneIdx * 3 + 2]
     }
 
-    private fun writeGlobalBone(boneIdx: Int, m: FloatArray) {
-        System.arraycopy(m, 0, globalPoses, boneIdx * 16, 16)
-    }
-
-    private fun setChildBoneEuler(boneIdx: Int, parentIdx: Int, pitchX: Float, yawY: Float, rollZ: Float) {
+    private fun setChildBoneEulerOn(
+        poses: FloatArray,
+        boneIdx: Int,
+        parentIdx: Int,
+        pitchX: Float,
+        yawY: Float,
+        rollZ: Float
+    ) {
         val lx = bindPos[boneIdx * 3] - bindPos[parentIdx * 3]
         val ly = bindPos[boneIdx * 3 + 1] - bindPos[parentIdx * 3 + 1]
         val lz = bindPos[boneIdx * 3 + 2] - bindPos[parentIdx * 3 + 2]
@@ -951,10 +1078,9 @@ class HeroSkeleton24B(
         if (yawY != 0f) Matrix.rotateM(mTmpA, 0, yawY, 0f, 1f, 0f)
         if (pitchX != 0f) Matrix.rotateM(mTmpA, 0, pitchX, 1f, 0f, 0f)
         if (rollZ != 0f) Matrix.rotateM(mTmpA, 0, rollZ, 0f, 0f, 1f)
-        Matrix.multiplyMM(globalPoses, boneIdx * 16, globalPoses, parentIdx * 16, mTmpA, 0)
+        Matrix.multiplyMM(poses, boneIdx * 16, poses, parentIdx * 16, mTmpA, 0)
     }
 
-    /** Computes SkinMatrix[i] = Pose[i] * Translate(-bindPos[i]) for all 24 bones in O(24) with zero GC! */
     private fun bakeSkinPalette() = bakeSkinPaletteFrom(globalPoses)
 
     private fun bakeSkinPaletteFrom(srcPoses: FloatArray) {

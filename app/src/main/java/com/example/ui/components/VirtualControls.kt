@@ -94,7 +94,8 @@ fun VirtualJoystick(
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
     var active by remember { mutableStateOf(false) }
 
-    val sprintEngaged = active && (hypot(knobOffset.x, knobOffset.y) / maxDragPx) > 0.85f
+    val knobFrac = hypot(knobOffset.x, knobOffset.y) / maxDragPx
+    val sprintEngaged = active && knobFrac > 0.85f
 
     Box(
         modifier = modifier
@@ -144,7 +145,7 @@ fun VirtualJoystick(
 
             drawCircle(
                 color = when {
-                    sprintEngaged -> AmberFloodlight
+                    sprintEngaged -> AmberFloodlight.copy(alpha = 0.88f)
                     active -> BioEmerald.copy(alpha = 0.85f)
                     else -> SteelBorder.copy(alpha = 0.8f)
                 },
@@ -398,9 +399,9 @@ fun ShooterActionCluster(
             )
         }
 
-        // Row 2 — Mobility & Dodge strip: Tactical Roll (i-frames) + Jump + Crouch
+        // Row 2 — Mobility & Dodge strip: Tactical Roll (camera-forward i-frames) + Crisp Jump + Crouch
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val rollAccent = when {

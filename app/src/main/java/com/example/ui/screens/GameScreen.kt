@@ -354,7 +354,7 @@ fun GameScreen(viewModel: GameViewModel) {
                 )
             }
 
-            // BOTTOM-LEFT: Virtual Analog Movement & Sprint Joystick
+            // BOTTOM-LEFT: Virtual Analog Movement Joystick
             VirtualJoystick(
                 onMove = { x, y -> viewModel.setJoystick(x, y) },
                 modifier = Modifier

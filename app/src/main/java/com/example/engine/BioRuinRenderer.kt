@@ -64,33 +64,36 @@ class BioRuinRenderer(
     // Static Pre-Allocated PBR Materials (zero allocation per frame!)
     private val matRoadHd = StandardMaterial3D(
         texture = TextureId.ROAD_HD,
-        albedoTint = Color3(0.95f, 0.96f, 0.98f),
+        albedoTint = Color3(0.94f, 0.96f, 0.99f),
         metallic = 0.08f,
-        roughness = 0.56f,
-        bumpStrength = 0.72f,
-        wetFactor = 0.92f,
+        roughness = 0.50f,
+        bumpStrength = 0.85f,
+        wetFactor = 1.0f,
         detailScale = 4.5f
     )
     private val matRuinBuilding = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
-        albedoTint = Color3(0.76f, 0.74f, 0.72f),
+        albedoTint = Color3(0.74f, 0.73f, 0.72f),
         metallic = 0.22f,
-        roughness = 0.74f,
-        bumpStrength = 0.55f
+        roughness = 0.68f,
+        bumpStrength = 0.58f,
+        wetFactor = 0.34f
     )
     private val matWreckedCar = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
         albedoTint = Color3(0.62f, 0.44f, 0.38f),
-        metallic = 0.62f,
-        roughness = 0.44f,
-        bumpStrength = 0.42f
+        metallic = 0.64f,
+        roughness = 0.40f,
+        bumpStrength = 0.45f,
+        wetFactor = 0.42f
     )
     private val matFortress = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
         albedoTint = Color3(1.0f, 0.98f, 0.95f),
         metallic = 0.54f,
-        roughness = 0.40f,
-        bumpStrength = 0.48f
+        roughness = 0.38f,
+        bumpStrength = 0.50f,
+        wetFactor = 0.28f
     )
     private val matShelter = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
@@ -298,10 +301,21 @@ class BioRuinRenderer(
             val camZ = world.playerZ
             val time = world.getWorldTime()
 
+            // Bind TLOU equirectangular sky reflections & dynamic Tactical Flashlight SpotLight3D
+            val skyTexId = textures.getTextureId(TextureId.SKY_DOME)
+            shader.setEnvSkyTexture(skyTexId)
+            val fwd = world.camera.forwardDir
+            val flashX = world.playerX + fwd.x * 0.28f
+            val flashY = world.playerY + 1.46f - world.crouchBlend * 0.42f
+            val flashZ = world.playerZ + fwd.z * 0.28f
+            shader.setFlashlight(flashX, flashY, flashZ, fwd.x, fwd.y, fwd.z, env.flashlightIntensity)
+            skinnedHeroShader.setFlashlight(flashX, flashY, flashZ, fwd.x, fwd.y, fwd.z, env.flashlightIntensity)
+
             // === PASS 1: INSTANCED ULTRA-HD WET URBAN ASPHALT ROAD (1 SINGLE DRAW CALL!) ===
             GLES30.glDisable(GLES30.GL_BLEND)
             val groundMesh = meshLoader.getMesh(MeshId.GROUND_TILE)
             val roadTex = textures.getTextureId(TextureId.ROAD_HD)
+            val roadNormalTex = textures.getTextureId(TextureId.ROAD_NORMAL)
             val tileSize = 12f
             val centerTileX = floor(camX / tileSize).toInt()
             val centerTileZ = floor(camZ / tileSize).toInt()
@@ -323,7 +337,8 @@ class BioRuinRenderer(
             }
             shader.drawInstancedRoad(
                 groundMesh, roadTex, matRoadHd, env, world.camera.eye,
-                lights, lightCount, vp, roadOffsetsXZ, roadCount
+                lights, lightCount, vp, roadOffsetsXZ, roadCount,
+                roadNormalTex = roadNormalTex
             )
 
             // === PASS 1B: INSTANCED GLOSSY WET BLOOD POOLS & ARTERIAL SPLATTERS (1 DRAW CALL!) ===
@@ -507,7 +522,7 @@ class BioRuinRenderer(
                 skinnedHeroShader.endZombieSoldierPass()
             }
 
-            // 3E. 24-Bone Continuous High-Density GPU-Skinned Velikan (AnimationTree Crossfade + Jump/Roll Mocap!)
+            // 3E. 24-Bone Continuous High-Density GPU-Skinned Velikan (TLOU Real FBX Mocap AnimationTree!)
             val reloadFrac = if (world.isReloading && world.reloadDuration > 0f) {
                 (1f - world.reloadTimer / world.reloadDuration).coerceIn(0f, 1f)
             } else 0f
@@ -525,13 +540,14 @@ class BioRuinRenderer(
                     localMoveRight = world.localMoveRight,
                     speedRatio = world.speedRatio,
                     stridePhase = world.stridePhase,
+                    locoAnimTime = world.locoAnimTime,
                     idleTime = time,
                     crouchBlend = world.crouchBlend,
-                    jumpBlend = world.jumpBlend,
-                    jumpAnimTime = world.jumpAnimTime,
-                    rollBlend = world.rollBlend,
-                    rollAnimTime = world.rollAnimTime,
-                    landSquash = world.landSquash,
+                    crouchStrafeBlend = world.crouchStrafeBlend,
+                    standToWalkTime = world.standToWalkTime,
+                    standToWalkBlend = world.standToWalkBlend,
+                    hitFlinchTime = world.hitFlinchTime,
+                    hitFlinchBlend = world.hitFlinchBlend,
                     leanPitchDeg = world.leanPitchDeg,
                     leanRollDeg = world.leanRollDeg,
                     breathTension = world.breathTension,
@@ -542,8 +558,11 @@ class BioRuinRenderer(
                     weaponSwapProgress = world.weaponSwapProgress,
                     backpackSwayX = world.backpackSwayX,
                     backpackSwayY = world.backpackSwayY,
-                    turnPivotPulse = world.turnPivotPulse,
-                    brakePlantBlend = world.brakePlantBlend,
+                    jumpBlend = world.jumpBlend,
+                    jumpAnimTime = world.jumpAnimTime,
+                    rollBlend = world.rollBlend,
+                    rollAnimTime = world.rollAnimTime,
+                    landSquash = world.landSquash,
                     hitFlash = world.playerHitFlash,
                     weapon = world.activeWeapon,
                     env = env,
@@ -633,6 +652,8 @@ class BioRuinRenderer(
             // === PASS 5: FIRST-PERSON (FPS) CONTINUOUS SKINNED ARMS + FIREARM + SWAY + RELOAD + SWAP ===
             if (world.camera.modeBlend >= 0.72f) {
                 GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
+                shader.setFlashlight(0f, 0f, 0f, 0f, 0f, -1f, 0f)
+                skinnedHeroShader.setFlashlight(0f, 0f, 0f, 0f, 0f, -1f, 0f)
                 val fpsEnv = env.copy(sunDirection = fpsSunDir, fogDensity = 0.0f)
                 val useFlash = world.muzzleFlashTimer > 0f
                 heroSkeleton.drawHeroFPS(

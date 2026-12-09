@@ -154,6 +154,7 @@ enum class CameraMode(val shortLabelPt: String) {
 
 enum class TextureId {
     ROAD_HD,
+    ROAD_NORMAL,
     OPERATOR_TACTICAL,
     TACTICAL_GEAR,
     WEAPON_GUNMETAL,
@@ -240,7 +241,9 @@ data class WorldEnvironment3D(
     val fogColor: Color3 = Color3(0.16f, 0.19f, 0.23f),
     val fogDensity: Float = 0.015f,
     val clearColor: Color3 = Color3(0.08f, 0.10f, 0.13f),
-    val exposure: Float = 1.15f
+    val exposure: Float = 1.15f,
+    val flashlightIntensity: Float = 0.28f,
+    val wetness: Float = 0.88f
 )
 
 /** Godot-style CPUParticles3D lightweight 3D burst particle (mutable for zero-GC pool reuse). */
@@ -317,6 +320,9 @@ class ShooterCameraRig3D {
     private var pendingDragPitch: Float = 0f
     private val swayYawSpring = SpringDamper(0f)
     private val swayPitchSpring = SpringDamper(0f)
+    private val fovSpring = SpringDamper(56f)
+    var currentFovDeg: Float = 56f
+        private set
 
     val eye = Vec3(0f, 1.8f, -4f)
     val lookTarget = Vec3(0f, 1.5f, 6f)
@@ -373,7 +379,8 @@ class ShooterCameraRig3D {
         aspect: Float,
         springArmCollision: (startX: Float, startZ: Float, desiredX: Float, desiredZ: Float) -> Float,
         playerY: Float = 0f,
-        rollBlend: Float = 0f
+        rollBlend: Float = 0f,
+        footfallBumpY: Float = 0f
     ) {
         // Compute smoothed angular velocity for TLOU natural weapon/head lag
         val invDt = (1f / dt.coerceAtLeast(0.004f)).coerceAtMost(140f)
@@ -419,12 +426,13 @@ class ShooterCameraRig3D {
         forwardDir.set(sinY * cosP, sinP, cosY * cosP)
         rightDir.set(-cosY, 0f, sinY)
 
-        // TLOU Third-Person intimate over-the-shoulder camera (follows Jump arc & dips kinetically on Roll!)
-        val tpsDist = 3.55f - adsBlend * 1.35f - crouchBlend * 0.35f + rollBlend * 0.25f
-        val tpsShoulder = 0.58f - adsBlend * 0.10f
-        val anchorY = 1.54f + playerY * 0.84f - crouchBlend * 0.44f - rollBlend * 0.36f + headBobY * 0.42f
+        // Cinematic The Last of Us Over-the-Shoulder Third-Person Camera
+        val tpsDist = 3.45f - adsBlend * 1.32f - crouchBlend * 0.34f + rollBlend * 0.22f
+        val tpsShoulder = 0.56f - adsBlend * 0.10f
+        val anchorY = 1.54f + playerY * 0.80f - crouchBlend * 0.44f - rollBlend * 0.34f +
+            headBobY * 0.42f + footfallBumpY * 0.48f
         val desiredTpsX = playerX - forwardDir.x * tpsDist + rightDir.x * tpsShoulder
-        val desiredTpsY = (anchorY - forwardDir.y * tpsDist + 0.20f).coerceIn(0.45f, 5.8f)
+        val desiredTpsY = (anchorY - forwardDir.y * tpsDist + 0.18f).coerceIn(0.45f, 5.8f)
         val desiredTpsZ = playerZ - forwardDir.z * tpsDist + rightDir.z * tpsShoulder
 
         val hitFraction = springArmCollision(playerX, playerZ, desiredTpsX, desiredTpsZ).coerceIn(0.28f, 1f)
@@ -432,9 +440,9 @@ class ShooterCameraRig3D {
         val tpsY = anchorY + (desiredTpsY - anchorY) * hitFraction
         val tpsZ = playerZ + (desiredTpsZ - playerZ) * hitFraction
 
-        // First-Person true human eye-level camera (follows Jump arc & lowers during Crouch/Roll)
+        // First-Person true human eye-level camera
         val fpsX = playerX + rightDir.x * headBobX + forwardDir.x * 0.12f
-        val fpsY = 1.65f + playerY - crouchBlend * 0.52f - rollBlend * 0.62f + headBobY
+        val fpsY = 1.65f + playerY - crouchBlend * 0.52f - rollBlend * 0.58f + headBobY + footfallBumpY * 0.65f
         val fpsZ = playerZ + rightDir.z * headBobX + forwardDir.z * 0.12f
 
         eye.set(
@@ -456,12 +464,16 @@ class ShooterCameraRig3D {
             0f, 1f, 0f
         )
 
-        val baseFov = if (mode == CameraMode.FIRST_PERSON) 68f else 56f
-        val fov = baseFov - adsBlend * 18f
+        // Smooth grounded TLOU FOV (56° TPS / 68° FPS -> tight ADS zoom)
+        val baseFov = 56f + modeBlend * 12f
+        val targetFov = (baseFov - adsBlend * 18f).coerceIn(36f, 76f)
+        currentFovDeg = fovSpring.step(targetFov, 0.13f, dt)
+
         val safeAspect = aspect.coerceAtLeast(1.1f)
-        Matrix.perspectiveM(projectionMatrix, 0, fov, safeAspect, 0.12f, 140f)
+        Matrix.perspectiveM(projectionMatrix, 0, currentFovDeg, safeAspect, 0.12f, 140f)
         Matrix.multiplyMM(viewProjectionMatrix, 0, projectionMatrix, 0, viewMatrix, 0)
         frustum.extractFromVP(viewProjectionMatrix)
-        Matrix.perspectiveM(fpsProjectionMatrix, 0, (62f - adsBlend * 14f), safeAspect, 0.04f, 12f)
+        val fpsVmFov = (62f - adsBlend * 14f).coerceIn(46f, 66f)
+        Matrix.perspectiveM(fpsProjectionMatrix, 0, fpsVmFov, safeAspect, 0.04f, 12f)
     }
 }

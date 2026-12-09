@@ -261,13 +261,13 @@ class SkyDomeShader {
                 float drift1 = uTime * 0.0024;
                 float drift2 = uTime * 0.0011;
 
-                // Map horizon (elev=0) -> v=0.96, zenith (elev=1) -> v=0.04 with subtle perspective warp
-                float vCoord = clamp(1.0 - pow(elev, 0.72) * 0.94, 0.03, 0.97);
+                // Map horizon (elev=0) -> v=0.82, zenith (elev=1) -> v=0.03 (pure dramatic TLOU clouds & golden horizon rifts!)
+                float vCoord = clamp(0.82 - pow(elev, 0.72) * 0.78, 0.03, 0.82);
 
                 // Layer 1: Primary Nano Banana dramatic storm clouds
                 vec3 cloudPrimary = sampleSeamlessDome(vec2(azimuth + drift1, vCoord));
                 // Layer 2: Secondary higher-altitude slow-drifting cloud depth (breaks any visual repetition!)
-                vec3 cloudHigh = sampleSeamlessDome(vec2(azimuth * 1.6 - drift2 + 0.27, clamp(vCoord * 0.85, 0.04, 0.92)));
+                vec3 cloudHigh = sampleSeamlessDome(vec2(azimuth * 1.6 - drift2 + 0.27, clamp(vCoord * 0.86, 0.03, 0.76)));
                 vec3 skyTexSrgb = mix(cloudPrimary, cloudPrimary * mix(vec3(0.84), vec3(1.22), cloudHigh), 0.36);
 
                 // Convert sRGB -> Linear (matching PBR shader's algebraic square!)
