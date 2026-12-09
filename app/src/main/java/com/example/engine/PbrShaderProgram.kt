@@ -43,7 +43,9 @@ class PbrShaderProgram {
     private val uDetailMap: Int
     private val uEnvMap: Int
     private val uUseNormalDetail: Int
+    private val uUseNormalOnly: Int
     private val uUseRoadNormal: Int
+    private val uIsValleyTerrain: Int
     private val uHasEnvMap: Int
     private val uFlashPos: Int
     private val uFlashDir: Int
@@ -60,13 +62,15 @@ class PbrShaderProgram {
     private val uPointLightPosRange: Int
     private val uPointLightColorEnergy: Int
 
-    // Instanced HD Road PBR uniforms (MultiMeshInstance3D)
+    // Instanced HD Valley Terrain PBR uniforms (MultiMeshInstance3D)
     private val rVP: Int
     private val rCameraPos: Int
     private val rAlbedoMap: Int
     private val rNormalMap: Int
+    private val rDetailMap: Int
     private val rEnvMap: Int
     private val rUseRoadNormal: Int
+    private val rIsValleyTerrain: Int
     private val rHasEnvMap: Int
     private val rFlashPos: Int
     private val rFlashDir: Int
@@ -153,7 +157,9 @@ class PbrShaderProgram {
         uDetailMap = GLES30.glGetUniformLocation(programId, "uDetailMap")
         uEnvMap = GLES30.glGetUniformLocation(programId, "uEnvMap")
         uUseNormalDetail = GLES30.glGetUniformLocation(programId, "uUseNormalDetail")
+        uUseNormalOnly = GLES30.glGetUniformLocation(programId, "uUseNormalOnly")
         uUseRoadNormal = GLES30.glGetUniformLocation(programId, "uUseRoadNormal")
+        uIsValleyTerrain = GLES30.glGetUniformLocation(programId, "uIsValleyTerrain")
         uHasEnvMap = GLES30.glGetUniformLocation(programId, "uHasEnvMap")
         uFlashPos = GLES30.glGetUniformLocation(programId, "uFlashPos")
         uFlashDir = GLES30.glGetUniformLocation(programId, "uFlashDir")
@@ -174,8 +180,10 @@ class PbrShaderProgram {
         rCameraPos = GLES30.glGetUniformLocation(roadInstancedProgramId, "uCameraPos")
         rAlbedoMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uAlbedoMap")
         rNormalMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uNormalMap")
+        rDetailMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uDetailMap")
         rEnvMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uEnvMap")
         rUseRoadNormal = GLES30.glGetUniformLocation(roadInstancedProgramId, "uUseRoadNormal")
+        rIsValleyTerrain = GLES30.glGetUniformLocation(roadInstancedProgramId, "uIsValleyTerrain")
         rHasEnvMap = GLES30.glGetUniformLocation(roadInstancedProgramId, "uHasEnvMap")
         rFlashPos = GLES30.glGetUniformLocation(roadInstancedProgramId, "uFlashPos")
         rFlashDir = GLES30.glGetUniformLocation(roadInstancedProgramId, "uFlashDir")
@@ -198,7 +206,7 @@ class PbrShaderProgram {
         rPointLightPosRange = GLES30.glGetUniformLocation(roadInstancedProgramId, "uPointLightPosRange")
         rPointLightColorEnergy = GLES30.glGetUniformLocation(roadInstancedProgramId, "uPointLightColorEnergy")
 
-        // Static default uniforms for road program (no emission/fresnel, alpha=1)
+        // Static default uniforms for instanced terrain program (no emission/fresnel, alpha=1)
         GLES30.glUseProgram(roadInstancedProgramId)
         GLES30.glUniform3f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uEmissionColor"), 0f, 0f, 0f)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uEmissionEnergy"), 0f)
@@ -207,9 +215,12 @@ class PbrShaderProgram {
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uAlpha"), 1f)
         GLES30.glUniform1i(rAlbedoMap, 0)
         GLES30.glUniform1i(rNormalMap, 1)
+        GLES30.glUniform1i(rDetailMap, 2)
         GLES30.glUniform1i(rEnvMap, 3)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uUseNormalDetail"), 0f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(roadInstancedProgramId, "uUseNormalOnly"), 0f)
         GLES30.glUniform1f(rUseRoadNormal, 0f)
+        GLES30.glUniform1f(rIsValleyTerrain, 0f)
         GLES30.glUniform1f(rHasEnvMap, 0f)
 
         GLES30.glUseProgram(programId)
@@ -218,7 +229,9 @@ class PbrShaderProgram {
         GLES30.glUniform1i(uDetailMap, 2)
         GLES30.glUniform1i(uEnvMap, 3)
         GLES30.glUniform1f(uUseNormalDetail, 0f)
+        GLES30.glUniform1f(uUseNormalOnly, 0f)
         GLES30.glUniform1f(uUseRoadNormal, 0f)
+        GLES30.glUniform1f(uIsValleyTerrain, 0f)
         GLES30.glUniform1f(uHasEnvMap, 0f)
 
         uShadowVP = GLES30.glGetUniformLocation(shadowProgramId, "uVP")
@@ -349,7 +362,7 @@ class PbrShaderProgram {
         envSkyTexId = texId
     }
 
-    /** Renders ALL frustum-visible HD wet urban asphalt tiles in ONE GPU instanced draw call! */
+    /** Renders ALL frustum-visible HD Valley Grass + Winding Dirt Trail terrain tiles in ONE GPU instanced draw call! */
     fun drawInstancedRoad(
         groundMesh: GpuMesh,
         roadTex: Int,
@@ -361,7 +374,8 @@ class PbrShaderProgram {
         vpMatrix: FloatArray,
         tileOffsetsXZ: FloatArray,
         instanceCount: Int,
-        roadNormalTex: Int = 0
+        roadNormalTex: Int = 0,
+        trailDirtTex: Int = 0
     ) {
         if (instanceCount <= 0 || roadInstancedVao == 0) return
         val clamped = instanceCount.coerceAtMost(MAX_ROAD_INSTANCES)
@@ -399,6 +413,11 @@ class PbrShaderProgram {
         if (roadNormalTex != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, roadNormalTex)
+        }
+        GLES30.glUniform1f(rIsValleyTerrain, if (trailDirtTex != 0) 1f else 0f)
+        if (trailDirtTex != 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, trailDirtTex)
         }
         GLES30.glUniform1f(rHasEnvMap, if (envSkyTexId != 0) 1f else 0f)
         if (envSkyTexId != 0) {
@@ -481,6 +500,9 @@ class PbrShaderProgram {
         GLES30.glUniform3f(uFlashDir, flashDirX, flashDirY, flashDirZ)
         GLES30.glUniform1f(uFlashIntensity, flashIntensity)
         GLES30.glUniform1f(uUseRoadNormal, 0f)
+        GLES30.glUniform1f(uIsValleyTerrain, 0f)
+        GLES30.glUniform1f(uUseNormalOnly, 0f)
+        GLES30.glUniform1f(uUseNormalDetail, 0f)
         GLES30.glUniform1f(uHasEnvMap, if (envSkyTexId != 0) 1f else 0f)
         if (envSkyTexId != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
@@ -500,8 +522,28 @@ class PbrShaderProgram {
     }
 
     /**
-     * Draws a static mesh with full original Albedo + Tangent-Space Normal Map + Nano Banana PBR Detail Map
-     * (used for the 12,891-triangle military turret from torreta.glb).
+     * Draws a static mesh with its clean original Albedo + Tangent-Space Normal Map only
+     * (zero artificial glow, zero Fresnel halo, zero over-metallic detail boost — used for Turrets).
+     */
+    fun drawMeshWithNormalOnly(
+        mesh: GpuMesh,
+        albedoTex: Int,
+        normalTex: Int,
+        material: StandardMaterial3D,
+        modelMatrix: FloatArray,
+        mvpMatrix: FloatArray,
+        hitFlashOverride: Float = 0f
+    ) {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, normalTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1f(uUseNormalOnly, 1f)
+        drawMesh(mesh, albedoTex, material, modelMatrix, mvpMatrix, hitFlashOverride)
+        GLES30.glUniform1f(uUseNormalOnly, 0f)
+    }
+
+    /**
+     * Draws a static mesh with full original Albedo + Tangent-Space Normal Map + PBR Detail Map.
      */
     fun drawMeshWithNormalAndDetail(
         mesh: GpuMesh,
@@ -687,7 +729,9 @@ class PbrShaderProgram {
             uniform sampler2D uDetailMap;
             uniform sampler2D uEnvMap;
             uniform mediump float uUseNormalDetail;
+            uniform mediump float uUseNormalOnly;
             uniform mediump float uUseRoadNormal;
+            uniform mediump float uIsValleyTerrain;
             uniform mediump float uHasEnvMap;
             uniform vec3 uCameraPos;
             uniform mediump vec3 uAlbedoTint;
@@ -769,11 +813,43 @@ class PbrShaderProgram {
                 return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
             }
 
+            float evalValleyTrailMask(vec2 wp) {
+                float mainX = sin(wp.y * 0.068) * 5.8 + cos(wp.y * 0.031) * 2.4;
+                float crossZ = sin(wp.x * 0.062 + 1.05) * 5.2 - 1.8;
+                float edgeNoise = sin(wp.x * 0.37 + wp.y * 0.29) * 0.42 + cos(wp.x * 0.19 - wp.y * 0.43) * 0.28;
+                float fMain = smoothstep(3.35 + edgeNoise, 1.35 + edgeNoise * 0.4, abs(wp.x - mainX));
+                float fCross = smoothstep(2.90 - edgeNoise * 0.8, 1.15, abs(wp.y - crossZ));
+                float dCamp = length(wp - vec2(-4.5, 4.8));
+                float fCamp = smoothstep(6.2 + edgeNoise, 2.8, dCamp) * 0.82;
+                return clamp(max(max(fMain, fCross), fCamp), 0.0, 1.0);
+            }
+
             void main() {
                 mediump vec3 baseRgb = texture(uAlbedoMap, vUv).rgb;
+                mediump float trailMask = 0.0;
 
-                // Dual-frequency HD urban asphalt micro-detail overlay
-                if (uDetailScale > 0.5) {
+                if (uIsValleyTerrain > 0.5) {
+                    // Tri-scale anti-tiling lush Pacific Northwest meadow grass + damp forest dirt trail splatting!
+                    vec2 worldUv = vWorldPos.xz * 0.22;
+                    vec2 rotUv = vec2(worldUv.x * 0.80 - worldUv.y * 0.60, worldUv.x * 0.60 + worldUv.y * 0.80) * 0.46 + vec2(0.31, 0.17);
+                    mediump vec3 grassNear = texture(uAlbedoMap, worldUv * 1.45).rgb;
+                    mediump vec3 grassFar  = texture(uAlbedoMap, rotUv).rgb;
+                    mediump vec3 grassMicro = texture(uAlbedoMap, worldUv * 4.2 + vec2(0.19, 0.53)).rgb;
+                    mediump float microLuma = dot(grassMicro, vec3(0.299, 0.587, 0.114));
+
+                    // Organic macro meadow biome shift (deep damp moss hollows <-> sunlit olive clover)
+                    float macroVar = sin(vWorldPos.x * 0.085 + 0.4) * cos(vWorldPos.z * 0.095 - 0.6) * 0.5 + 0.5;
+                    mediump vec3 meadowRgb = mix(grassNear, grassFar, 0.36) * mix(0.84, 1.16, microLuma);
+                    meadowRgb *= mix(vec3(0.84, 0.94, 0.80), vec3(1.06, 1.04, 0.88), macroVar);
+
+                    // Winding damp forest dirt trail (uDetailMap = TERRAIN_TRAIL_DIRT)
+                    trailMask = evalValleyTrailMask(vWorldPos.xz);
+                    mediump vec3 dirtNear = texture(uDetailMap, worldUv * 1.35).rgb;
+                    mediump vec3 dirtFar  = texture(uDetailMap, rotUv * 1.15).rgb;
+                    mediump vec3 dirtRgb  = mix(dirtNear, dirtFar, 0.32) * mix(0.86, 1.14, microLuma);
+
+                    baseRgb = clamp(mix(meadowRgb, dirtRgb, trailMask), 0.0, 1.0);
+                } else if (uDetailScale > 0.5) {
                     mediump vec3 detailTex = texture(uAlbedoMap, vUv * uDetailScale + vec2(0.37, 0.19)).rgb;
                     mediump float detailLuma = dot(detailTex, vec3(0.299, 0.587, 0.114));
                     baseRgb = clamp(baseRgb * mix(0.82, 1.18, detailLuma), 0.0, 1.0);
@@ -789,17 +865,19 @@ class PbrShaderProgram {
                 mediump float puddleMask = 0.0;
 
                 if (uUseRoadNormal > 0.5) {
-                    // True OpenGL Tangent-Space Normal Map for Nano Banana Cracked Wet Asphalt!
-                    vec3 nMacro = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
-                    vec3 nMicro = texture(uNormalMap, vUv * 3.8 + vec2(0.23, 0.41)).xyz * 2.0 - 1.0;
+                    // True OpenGL Tangent-Space Normal Map for high-res grass ground / terrain relief!
+                    vec2 nUv = (uIsValleyTerrain > 0.5) ? (vWorldPos.xz * 0.32) : vUv;
+                    vec3 nMacro = texture(uNormalMap, nUv).xyz * 2.0 - 1.0;
+                    vec3 nMicro = texture(uNormalMap, nUv * 3.1 + vec2(0.23, 0.41)).xyz * 2.0 - 1.0;
+                    float nAmp = (uIsValleyTerrain > 0.5) ? 0.92 : 1.15;
                     vec3 roadTanN = normalize(vec3(
-                        (nMacro.x + nMicro.x * 0.45) * 1.15,
-                        (nMacro.y + nMicro.y * 0.45) * 1.15,
-                        max(nMacro.z, 0.25)
+                        (nMacro.x + nMicro.x * 0.42) * nAmp,
+                        (nMacro.y + nMicro.y * 0.42) * nAmp,
+                        max(nMacro.z, 0.30)
                     ));
-                    // Road planar basis: Tangent=+X, Bitangent=+Z, Normal=+Y
-                    N = normalize(vec3(roadTanN.x, roadTanN.z, roadTanN.y));
-                } else if (uUseNormalDetail > 0.5) {
+                    // Blend tangent normal with sculpted terrain vertex normal
+                    N = normalize(vec3(N.x + roadTanN.x * 0.85, max(N.y * roadTanN.z, 0.25), N.z + roadTanN.y * 0.85));
+                } else if (uUseNormalOnly > 0.5 || uUseNormalDetail > 0.5) {
                     vec3 dp1 = dFdx(vWorldPos);
                     vec3 dp2 = dFdy(vWorldPos);
                     vec2 duv1 = dFdx(vUv);
@@ -811,14 +889,16 @@ class PbrShaderProgram {
                     float invmax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-6);
                     mat3 tbn = mat3(T * invmax, B * invmax, N);
                     vec3 mapN = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
-                    mapN.xy *= 1.12;
+                    mapN.xy *= (uUseNormalOnly > 0.5) ? 1.0 : 1.12;
                     N = normalize(tbn * normalize(mapN));
 
-                    mediump vec3 detRgb = texture(uDetailMap, vUv * 3.5).rgb;
-                    mediump float detLuma = dot(detRgb, vec3(0.299, 0.587, 0.114));
-                    albedo *= mix(0.86, 1.16, detLuma);
-                    roughness = clamp(uRoughness + (0.48 - detLuma) * 0.28, 0.16, 0.88);
-                    metallic = clamp(uMetallic + (detLuma - 0.42) * 0.22, 0.25, 0.96);
+                    if (uUseNormalDetail > 0.5) {
+                        mediump vec3 detRgb = texture(uDetailMap, vUv * 3.5).rgb;
+                        mediump float detLuma = dot(detRgb, vec3(0.299, 0.587, 0.114));
+                        albedo *= mix(0.86, 1.16, detLuma);
+                        roughness = clamp(uRoughness + (0.48 - detLuma) * 0.28, 0.16, 0.88);
+                        metallic = clamp(uMetallic + (detLuma - 0.42) * 0.22, 0.25, 0.96);
+                    }
                 } else if (uBumpStrength > 0.01) {
                     vec3 bumpGrad = dFdx(vWorldPos) * dFdx(luma) + dFdy(vWorldPos) * dFdy(luma);
                     float gradSq = dot(bumpGrad, bumpGrad);
@@ -827,8 +907,20 @@ class PbrShaderProgram {
                     }
                 }
 
-                // Photorealistic TLOU Rainwater Puddles: darkens damp stone, flattens water surface normal to mirror-smooth (0,1,0)!
-                if (uWetFactor > 0.01) {
+                // Selective Natural Moisture: lush meadow grass stays matte/velvety; mud trails hold damp rainwater puddles!
+                if (uIsValleyTerrain > 0.5) {
+                    roughness = mix(0.86, 0.58, trailMask);
+                    metallic = 0.0;
+                    if (trailMask > 0.18 && uWetFactor > 0.01) {
+                        float p1 = sin(vWorldPos.x * 0.31 + 0.5) * cos(vWorldPos.z * 0.35 - 0.4);
+                        float p2 = sin(vWorldPos.x * 0.62 - vWorldPos.z * 0.47) * 0.5;
+                        float puddleField = (p1 + p2) * 0.35 + 0.5;
+                        puddleMask = smoothstep(0.36, 0.16, luma) * smoothstep(0.38, 0.72, puddleField) * trailMask * uWetFactor;
+                        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), puddleMask * 0.88));
+                        roughness = clamp(mix(roughness, 0.09, puddleMask), 0.08, 0.94);
+                        albedo *= mix(1.0, 0.62, puddleMask);
+                    }
+                } else if (uWetFactor > 0.01) {
                     float p1 = sin(vWorldPos.x * 0.23 + 0.5) * cos(vWorldPos.z * 0.27 - 0.4);
                     float p2 = sin(vWorldPos.x * 0.51 - vWorldPos.z * 0.39) * 0.5;
                     float puddleField = (p1 + p2) * 0.35 + 0.5;
@@ -836,7 +928,6 @@ class PbrShaderProgram {
                     float dampSheen = smoothstep(0.45, 0.78, puddleField) * 0.38 * uWetFactor;
                     float effWet = max(puddleMask, dampSheen);
                     if (uUseRoadNormal > 0.5) {
-                        // Standing water flattens normal completely while cracked asphalt edges stay tactile!
                         N = normalize(mix(N, vec3(0.0, 1.0, 0.0), puddleMask * 0.92));
                     }
                     roughness = clamp(mix(roughness, 0.06, effWet), 0.05, 0.94);

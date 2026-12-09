@@ -33,6 +33,10 @@ class TextureAtlasManager(private val context: Context) {
 
         loadTexture(TextureId.ROAD_HD, R.drawable.img_tlou_wet_asphalt_1796821373028)
         loadTexture(TextureId.ROAD_NORMAL, R.drawable.img_tlou_asphalt_normal_1796821374184)
+        loadTexture(TextureId.TERRAIN_GRASS_ALBEDO, R.drawable.img_terrain_grass_albedo_1796842392720)
+        loadTexture(TextureId.TERRAIN_GRASS_NORMAL, R.drawable.img_terrain_grass_normal_1796842393059)
+        loadTexture(TextureId.TERRAIN_TRAIL_DIRT, R.drawable.img_terrain_trail_dirt_1796842394495)
+        loadTexture(TextureId.FOLIAGE_GRASS_PINE, R.drawable.img_foliage_grass_pine_1796842394139)
         loadTexture(TextureId.OPERATOR_TACTICAL, R.drawable.img_tex_operator_tactical_1796795941775)
         loadTexture(TextureId.TACTICAL_GEAR, R.drawable.tex_tactical_boots_gloves_1796797188904)
         loadTexture(TextureId.WEAPON_GUNMETAL, R.drawable.img_tex_weapon_gunmetal_1796795941454)
@@ -43,7 +47,7 @@ class TextureAtlasManager(private val context: Context) {
         loadTexture(TextureId.HERO_MICRO_NORMAL, R.drawable.img_hero_fabric_micro_normal_1796798292794)
         loadTexture(
             id = TextureId.SKY_DOME,
-            resId = R.drawable.img_tlou_env_sky_1796821373116,
+            resId = R.drawable.img_tlou_valley_sky_1796842395064,
             wrapS = GLES30.GL_REPEAT,
             wrapT = GLES30.GL_CLAMP_TO_EDGE
         )

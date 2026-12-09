@@ -6,12 +6,14 @@ import com.example.engine.BloodDecal3D
 import com.example.engine.BloodDecalShader
 import com.example.engine.CameraMode
 import com.example.engine.Color3
+import com.example.engine.InteractiveGrassShader
 import com.example.engine.MeshId
 import com.example.engine.OmniLight3D
 import com.example.engine.Particle3D
 import com.example.engine.ShooterCameraRig3D
 import com.example.engine.Signal
 import com.example.engine.SpringDamper
+import com.example.engine.ValleyTerrainMath
 import com.example.engine.Vec3
 import com.example.engine.WorldEnvironment3D
 import java.util.UUID
@@ -260,6 +262,8 @@ class BioRuinWorld {
 
     // Pre-allocated zero-GC OmniLight3D pool (8 lights max)
     val activeLightPool: List<OmniLight3D> = List(8) { OmniLight3D() }
+    // Pre-allocated zero-GC Interactive 3D Grass contact interactors (Player + up to 23 nearest Zombies)
+    val grassInteractors: FloatArray = FloatArray(InteractiveGrassShader.MAX_INTERACTORS * 4)
 
     // Arsenal & Shooting state
     var activeWeapon = WeaponType.ASSAULT_RIFLE
@@ -339,38 +343,57 @@ class BioRuinWorld {
     val particles = mutableListOf<Particle3D>()
 
     init {
-        buildUrbanRuinsLayout()
+        buildTlouValleyLayout()
         resetNewRun()
     }
 
-    private fun buildUrbanRuinsLayout() {
+    /**
+     * Constructs a lush Pacific Northwest The Last of Us overgrown valley:
+     * - Overgrown concrete ruins set naturally off the winding dirt trails
+     * - Dense perimeter & meadow pine groves (Douglas firs)
+     * - Mossy granite boulder outcrops & fallen pine logs for tactical cover
+     * - Rusted overgrown vehicles along the old muddy valley road
+     */
+    private fun buildTlouValleyLayout() {
         staticProps.clear()
-        val buildings = listOf(
-            Triple(-26f, -26f, 0f), Triple(26f, -26f, 90f),
-            Triple(-26f, 26f, 180f), Triple(26f, 26f, 270f),
-            Triple(-42f, -6f, 15f), Triple(42f, 8f, 195f),
-            Triple(-8f, -42f, 85f), Triple(10f, 42f, 260f),
-            Triple(-40f, -38f, 45f), Triple(40f, -38f, 135f),
-            Triple(-40f, 38f, 225f), Triple(40f, 38f, 315f),
-            Triple(-19f, 12f, 90f), Triple(19f, -13f, 0f)
+
+        fun clearOfCampAndTrails(px: Float, pz: Float, minPad: Float, allowNearTrail: Boolean = false): Boolean {
+            if (hypot(px, pz) < 9.5f + minPad) return false
+            if (hypot(px + 6f, pz - 6f) < 6.5f + minPad) return false
+            if (hypot(px - 3.8f, pz - 5.5f) < 4.5f + minPad) return false
+            if (!allowNearTrail && ValleyTerrainMath.trailMask(px, pz) > 0.34f) return false
+            for (existing in staticProps) {
+                if (hypot(existing.x - px, existing.z - pz) < existing.collisionRadius + minPad + 1.4f) return false
+            }
+            return true
+        }
+
+        // 1. Overgrown Concrete Ruins & Outpost Shells (TLOU Seattle/Jackson aesthetic)
+        val ruins = listOf(
+            Triple(-24f, -24f, 18f), Triple(25f, -23f, 102f),
+            Triple(-25f, 24f, 194f), Triple(26f, 25f, 280f),
+            Triple(-40f, -12f, 26f), Triple(41f, 14f, 205f),
+            Triple(-16f, -40f, 82f), Triple(18f, 41f, 255f),
+            Triple(-20f, 13f, 94f), Triple(21f, -14f, 8f)
         )
-        buildings.forEachIndexed { idx, (bx, bz, rot) ->
-            val sc = 0.92f + (idx % 3) * 0.16f
+        ruins.forEachIndexed { idx, (bx, bz, rot) ->
+            val sc = 0.88f + (idx % 3) * 0.14f
             staticProps.add(
                 StaticPropNode(
                     meshId = MeshId.RUIN_BUILDING,
                     x = bx, z = bz, rotationY = rot,
-                    scaleX = sc, scaleY = sc * (0.95f + (idx % 2) * 0.25f), scaleZ = sc,
-                    collisionRadius = 2.65f * sc,
+                    scaleX = sc, scaleY = sc * (0.90f + (idx % 2) * 0.22f), scaleZ = sc,
+                    collisionRadius = 2.55f * sc,
                     isBuilding = true
                 )
             )
         }
+
+        // 2. Rusted Overgrown Vehicles along the old valley trail
         val cars = listOf(
-            Triple(-11f, -9f, 32f), Triple(12f, 11f, -58f),
-            Triple(-24f, 4f, 88f), Triple(24f, -4f, -94f),
-            Triple(3f, -24f, 12f), Triple(-5f, 25f, 170f),
-            Triple(-31f, -16f, 125f), Triple(31f, 19f, -40f)
+            Triple(-10.5f, -12f, 28f), Triple(11.5f, 13f, -52f),
+            Triple(-22f, 4.5f, 84f), Triple(22.5f, -5.5f, -96f),
+            Triple(6.5f, -26f, 16f), Triple(-8.5f, 28f, 168f)
         )
         cars.forEach { (cx, cz, rot) ->
             staticProps.add(
@@ -378,10 +401,104 @@ class BioRuinWorld {
                     meshId = MeshId.WRECKED_CAR,
                     x = cx, z = cz, rotationY = rot,
                     scaleX = 1.0f, scaleY = 1.0f, scaleZ = 1.0f,
-                    collisionRadius = 1.55f,
+                    collisionRadius = 1.52f,
                     isBuilding = false
                 )
             )
+        }
+
+        // 3. Mossy Granite Boulders & Natural Cover Outcrops
+        val boulderCoords = listOf(
+            Triple(10.5f, -7.5f, 1.15f), Triple(-13.5f, 14.5f, 1.32f),
+            Triple(15.5f, 8.5f, 1.24f), Triple(-15.0f, -18.0f, 1.40f),
+            Triple(28.5f, -9.5f, 1.55f), Triple(-29.5f, 10.5f, 1.48f),
+            Triple(13.0f, 29.5f, 1.38f), Triple(-14.5f, -31.0f, 1.42f),
+            Triple(34.0f, 28.0f, 1.65f), Triple(-34.5f, -29.0f, 1.60f),
+            Triple(36.0f, -26.5f, 1.52f), Triple(-35.0f, 29.5f, 1.46f),
+            Triple(-7.5f, 17.5f, 1.08f), Triple(8.5f, -19.5f, 1.18f),
+            Triple(-31.0f, -6.0f, 1.36f), Triple(31.5f, 4.5f, 1.30f),
+            Triple(4.0f, 35.5f, 1.44f), Triple(-4.5f, -36.5f, 1.40f)
+        )
+        boulderCoords.forEachIndexed { idx, (rx, rz, sc) ->
+            if (clearOfCampAndTrails(rx, rz, 1.2f * sc, allowNearTrail = false)) {
+                staticProps.add(
+                    StaticPropNode(
+                        meshId = MeshId.MOSSY_BOULDER,
+                        x = rx, z = rz, rotationY = (idx * 53f) % 360f,
+                        scaleX = sc, scaleY = sc * (0.82f + (idx % 3) * 0.14f), scaleZ = sc * 0.92f,
+                        collisionRadius = 1.18f * sc,
+                        isBuilding = false
+                    )
+                )
+            }
+        }
+
+        // 4. Mossy Fallen Pine Logs (organic woodland waist-high cover)
+        val logCoords = listOf(
+            Triple(11.5f, 3.2f, 24f), Triple(-14.0f, -5.5f, 118f),
+            Triple(-16.5f, 20.5f, 52f), Triple(17.5f, -21.0f, 146f),
+            Triple(-28.0f, -15.5f, 75f), Triple(29.0f, 17.5f, 12f),
+            Triple(9.5f, 21.5f, 162f), Triple(-11.0f, -24.5f, 38f)
+        )
+        logCoords.forEach { (lx, lz, rot) ->
+            if (clearOfCampAndTrails(lx, lz, 1.1f, allowNearTrail = false)) {
+                staticProps.add(
+                    StaticPropNode(
+                        meshId = MeshId.FALLEN_LOG,
+                        x = lx, z = lz, rotationY = rot,
+                        scaleX = 1.0f, scaleY = 1.0f, scaleZ = 1.0f,
+                        collisionRadius = 1.10f,
+                        isBuilding = false
+                    )
+                )
+            }
+        }
+
+        // 5. Pacific Northwest Evergreen Pine Groves (mid-valley clusters + rich perimeter forest!)
+        val detRng = Random(42077)
+        // Perimeter ring forest framing the valley floor into the distant hills
+        for (i in 0 until 34) {
+            val angle = (i / 34f) * (2f * PI.toFloat()) + (detRng.nextFloat() - 0.5f) * 0.12f
+            val dist = 41.5f + detRng.nextFloat() * 10.5f
+            val tx = cos(angle) * dist
+            val tz = sin(angle) * dist
+            val sc = 0.95f + detRng.nextFloat() * 0.58f
+            if (clearOfCampAndTrails(tx, tz, 0.85f * sc, allowNearTrail = false)) {
+                staticProps.add(
+                    StaticPropNode(
+                        meshId = MeshId.PINE_TREE,
+                        x = tx, z = tz, rotationY = detRng.nextFloat() * 360f,
+                        scaleX = sc, scaleY = sc * (0.94f + detRng.nextFloat() * 0.24f), scaleZ = sc,
+                        collisionRadius = 0.78f * sc,
+                        isBuilding = false
+                    )
+                )
+            }
+        }
+        // Interior woodland clusters framing clearings, trails, and overgrown ruins
+        val interiorPines = listOf(
+            Pair(-12.5f, 8.5f), Pair(-15.5f, 11.2f), Pair(-10.2f, 22.5f),
+            Pair(13.5f, -12.5f), Pair(16.8f, -15.0f), Pair(12.2f, 18.8f),
+            Pair(-18.5f, -9.2f), Pair(-21.2f, -13.0f), Pair(22.5f, 9.5f),
+            Pair(25.2f, 12.8f), Pair(-29.5f, -1.5f), Pair(29.8f, -16.5f),
+            Pair(-6.8f, -18.5f), Pair(7.2f, 24.5f), Pair(-23.0f, 33.5f),
+            Pair(24.0f, -33.5f), Pair(-33.5f, 18.5f), Pair(34.5f, -14.0f),
+            Pair(-17.0f, -32.0f), Pair(18.5f, 31.5f), Pair(-35.5f, -20.5f),
+            Pair(35.0f, 21.5f), Pair(-9.2f, 34.5f), Pair(10.8f, -34.5f)
+        )
+        interiorPines.forEachIndexed { idx, (tx, tz) ->
+            val sc = 0.86f + (idx % 4) * 0.16f
+            if (clearOfCampAndTrails(tx, tz, 0.82f * sc, allowNearTrail = false)) {
+                staticProps.add(
+                    StaticPropNode(
+                        meshId = MeshId.PINE_TREE,
+                        x = tx, z = tz, rotationY = (idx * 67f) % 360f,
+                        scaleX = sc, scaleY = sc * (0.95f + (idx % 3) * 0.12f), scaleZ = sc,
+                        collisionRadius = 0.78f * sc,
+                        isBuilding = false
+                    )
+                )
+            }
         }
     }
 
@@ -515,7 +632,7 @@ class BioRuinWorld {
         rollInvulnTimer = 0f
         rollCooldown = 0f
 
-        // Forward tactical safe bunker & solar floodlight near central urban avenue
+        // Forward tactical safe bunker, floodlight, and solid matte sentry turret at the valley clearing!
         structures.add(
             StructureNode(
                 uid = UUID.randomUUID().toString(),
@@ -532,6 +649,15 @@ class BioRuinWorld {
                 x = -3f, z = 9f, rotationY = 150f,
                 hp = StructureType.SOLAR_FLOODLIGHT.maxHp,
                 maxHp = StructureType.SOLAR_FLOODLIGHT.maxHp
+            )
+        )
+        structures.add(
+            StructureNode(
+                uid = UUID.randomUUID().toString(),
+                type = StructureType.PLASMA_TURRET,
+                x = 3.8f, z = 5.5f, rotationY = 0f,
+                hp = StructureType.PLASMA_TURRET.maxHp,
+                maxHp = StructureType.PLASMA_TURRET.maxHp
             )
         )
 
@@ -1200,7 +1326,8 @@ class BioRuinWorld {
         val prevPlayerZ = playerZ
         val nextX = (playerX + playerVx * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
         val nextZ = (playerZ + playerVz * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
-        val resolved = resolveObstacleCollision(nextX, nextZ, PLAYER_RADIUS, collideWalls = false)
+        // Solid physical collision against valley obstacles, turrets, bunkers, and walls!
+        val resolved = resolveObstacleCollision(nextX, nextZ, PLAYER_RADIUS, collideWalls = true)
         playerX = resolved.first
         playerZ = resolved.second
 
@@ -1831,10 +1958,17 @@ class BioRuinWorld {
         val dirZ = dz / len
         var best = 1f
         for (prop in staticProps) {
-            if (!prop.isBuilding) continue
+            if (!prop.isBuilding && prop.meshId != MeshId.MOSSY_BOULDER) continue
             val t = raySphereXZ(startX, startZ, dirX, dirZ, prop.x, prop.z, prop.collisionRadius + 0.45f)
             if (t != null && t > 0f && t < len) {
                 best = min(best, (t - 0.25f) / len)
+            }
+        }
+        for (st in structures) {
+            if (st.type == StructureType.SOLAR_FLOODLIGHT) continue
+            val t = raySphereXZ(startX, startZ, dirX, dirZ, st.x, st.z, st.type.radius + 0.30f)
+            if (t != null && t > 0f && t < len) {
+                best = min(best, (t - 0.20f) / len)
             }
         }
         return best.coerceIn(0.28f, 1f)
@@ -1919,58 +2053,58 @@ class BioRuinWorld {
     }
 
     private fun updateDayNightEnvironment() {
-        // Cinematic The Last of Us Atmospheric Lighting (Seattle Overcast Damp Day, Golden-Amber Dusk, Deep Foggy Night)
+        // Cinematic The Last of Us Pacific Northwest Overgrown Valley Lighting (Damp Woodland Day, Golden Dusk, Misty Night)
         val dayEnv = WorldEnvironment3D(
             sunDirection = Vec3(0.46f, 0.78f, 0.42f).normalized(),
-            sunColor = Color3(1.0f, 0.90f, 0.76f),
-            sunEnergy = 1.92f,
-            skyAmbient = Color3(0.32f, 0.39f, 0.45f),
-            groundAmbient = Color3(0.11f, 0.13f, 0.12f),
-            fogColor = Color3(0.22f, 0.26f, 0.29f),
-            fogDensity = 0.015f,
-            clearColor = Color3(0.13f, 0.16f, 0.19f),
-            exposure = 1.22f,
-            flashlightIntensity = 0.26f,
-            wetness = 0.92f
+            sunColor = Color3(1.0f, 0.93f, 0.80f),
+            sunEnergy = 2.05f,
+            skyAmbient = Color3(0.34f, 0.41f, 0.44f),
+            groundAmbient = Color3(0.11f, 0.16f, 0.10f),
+            fogColor = Color3(0.24f, 0.29f, 0.28f),
+            fogDensity = 0.0135f,
+            clearColor = Color3(0.14f, 0.18f, 0.18f),
+            exposure = 1.24f,
+            flashlightIntensity = 0.22f,
+            wetness = 0.88f
         )
         val duskEnv = WorldEnvironment3D(
             sunDirection = Vec3(0.84f, 0.28f, 0.32f).normalized(),
-            sunColor = Color3(1.0f, 0.52f, 0.24f),
-            sunEnergy = 1.58f,
-            skyAmbient = Color3(0.26f, 0.19f, 0.23f),
-            groundAmbient = Color3(0.08f, 0.07f, 0.08f),
-            fogColor = Color3(0.20f, 0.14f, 0.15f),
-            fogDensity = 0.018f,
-            clearColor = Color3(0.11f, 0.08f, 0.09f),
-            exposure = 1.16f,
+            sunColor = Color3(1.0f, 0.56f, 0.26f),
+            sunEnergy = 1.65f,
+            skyAmbient = Color3(0.27f, 0.21f, 0.23f),
+            groundAmbient = Color3(0.08f, 0.09f, 0.07f),
+            fogColor = Color3(0.21f, 0.16f, 0.15f),
+            fogDensity = 0.0165f,
+            clearColor = Color3(0.11f, 0.09f, 0.09f),
+            exposure = 1.18f,
             flashlightIntensity = 0.95f,
-            wetness = 0.95f
+            wetness = 0.92f
         )
         val nightEnv = WorldEnvironment3D(
             sunDirection = Vec3(-0.38f, 0.68f, -0.45f).normalized(),
-            sunColor = Color3(0.36f, 0.56f, 0.88f),
-            sunEnergy = 0.68f,
-            skyAmbient = Color3(0.09f, 0.14f, 0.22f),
-            groundAmbient = Color3(0.03f, 0.05f, 0.07f),
-            fogColor = Color3(0.05f, 0.08f, 0.13f),
-            fogDensity = 0.024f,
-            clearColor = Color3(0.03f, 0.05f, 0.09f),
-            exposure = 1.14f,
-            flashlightIntensity = 1.65f,
-            wetness = 0.96f
+            sunColor = Color3(0.38f, 0.58f, 0.88f),
+            sunEnergy = 0.72f,
+            skyAmbient = Color3(0.09f, 0.15f, 0.21f),
+            groundAmbient = Color3(0.03f, 0.06f, 0.05f),
+            fogColor = Color3(0.05f, 0.09f, 0.12f),
+            fogDensity = 0.022f,
+            clearColor = Color3(0.03f, 0.05f, 0.08f),
+            exposure = 1.16f,
+            flashlightIntensity = 1.70f,
+            wetness = 0.94f
         )
         val dawnEnv = WorldEnvironment3D(
             sunDirection = Vec3(-0.74f, 0.38f, 0.36f).normalized(),
-            sunColor = Color3(0.98f, 0.76f, 0.56f),
-            sunEnergy = 1.38f,
-            skyAmbient = Color3(0.26f, 0.30f, 0.36f),
-            groundAmbient = Color3(0.09f, 0.11f, 0.12f),
-            fogColor = Color3(0.18f, 0.21f, 0.24f),
-            fogDensity = 0.017f,
-            clearColor = Color3(0.10f, 0.12f, 0.15f),
-            exposure = 1.18f,
-            flashlightIntensity = 0.58f,
-            wetness = 0.92f
+            sunColor = Color3(0.98f, 0.78f, 0.58f),
+            sunEnergy = 1.48f,
+            skyAmbient = Color3(0.27f, 0.32f, 0.35f),
+            groundAmbient = Color3(0.09f, 0.13f, 0.10f),
+            fogColor = Color3(0.19f, 0.23f, 0.23f),
+            fogDensity = 0.0155f,
+            clearColor = Color3(0.10f, 0.13f, 0.14f),
+            exposure = 1.20f,
+            flashlightIntensity = 0.55f,
+            wetness = 0.90f
         )
 
         environment = when {
@@ -2219,6 +2353,20 @@ class BioRuinWorld {
                     dirZ += (pdz / pd) * push * 2.2f
                 }
             }
+            // Also steer around solid turrets & non-target structures so zombies don't snag on turret bases!
+            for (i in 0 until structures.size) {
+                val st = structures[i]
+                if (st === targetStruct) continue
+                val sdx = z.x - st.x
+                val sdz = z.z - st.z
+                val sd = hypot(sdx, sdz)
+                val avoid = st.type.radius + z.kind.radius + 0.70f
+                if (sd < avoid && sd > 0.01f) {
+                    val push = (avoid - sd) / avoid
+                    dirX += (sdx / sd) * push * 2.4f
+                    dirZ += (sdz / sd) * push * 2.4f
+                }
+            }
             val dLen = hypot(dirX, dirZ).coerceAtLeast(0.01f)
             dirX /= dLen
             dirZ /= dLen
@@ -2464,31 +2612,64 @@ class BioRuinWorld {
     private fun resolveObstacleCollision(x: Float, z: Float, radius: Float, collideWalls: Boolean): Pair<Float, Float> {
         var rx = x
         var rz = z
-        for (p in staticProps) {
-            val dx = rx - p.x
-            val dz = rz - p.z
-            val d = hypot(dx, dz)
-            val minD = p.collisionRadius + radius
-            if (d < minD && d > 0.001f) {
-                val push = minD - d
-                rx += (dx / d) * push
-                rz += (dz / d) * push
-            }
-        }
-        if (collideWalls) {
-            for (s in structures) {
-                val dx = rx - s.x
-                val dz = rz - s.z
+        // 2-pass smooth radial relaxation prevents snagging between adjacent turrets, boulders, and ruins
+        repeat(2) {
+            for (p in staticProps) {
+                val dx = rx - p.x
+                val dz = rz - p.z
                 val d = hypot(dx, dz)
-                val minD = s.type.radius + radius
+                val minD = p.collisionRadius + radius
                 if (d < minD && d > 0.001f) {
                     val push = minD - d
                     rx += (dx / d) * push
                     rz += (dz / d) * push
                 }
             }
+            if (collideWalls) {
+                for (s in structures) {
+                    val dx = rx - s.x
+                    val dz = rz - s.z
+                    val d = hypot(dx, dz)
+                    val minD = s.type.radius + radius
+                    if (d < minD && d > 0.001f) {
+                        val push = minD - d
+                        rx += (dx / d) * push
+                        rz += (dz / d) * push
+                    }
+                }
+            }
         }
         return rx to rz
+    }
+
+    /** Zero-allocation Interactive 3D Grass contact interactor packer (Player + nearest 23 Zombies). */
+    fun fillGrassInteractors(): Int {
+        var count = 0
+        // Slot 0: Operator Velikan (wider bend swath when crouching or rolling through tall grass!)
+        val playerRad = 1.15f + crouchBlend * 0.28f + rollBlend * 0.45f
+        val playerStr = (1.08f + rollBlend * 0.35f) * (1f - (playerY * 0.65f).coerceIn(0f, 0.85f))
+        grassInteractors[0] = playerX
+        grassInteractors[1] = playerZ
+        grassInteractors[2] = playerRad
+        grassInteractors[3] = playerStr
+        count++
+
+        // Slots 1..23: Active nearby zombies parting & flattening grass as they stalk the player
+        val maxDistSq = 28f * 28f
+        for (i in 0 until zombies.size) {
+            if (count >= InteractiveGrassShader.MAX_INTERACTORS) break
+            val z = zombies[i]
+            val dx = z.x - playerX
+            val dz = z.z - playerZ
+            if (dx * dx + dz * dz > maxDistSq) continue
+            val o = count * 4
+            grassInteractors[o] = z.x
+            grassInteractors[o + 1] = z.z
+            grassInteractors[o + 2] = z.kind.radius + (if (z.isDying) 0.95f else 0.68f)
+            grassInteractors[o + 3] = if (z.kind.isBrute) 1.38f else if (z.isDying) 1.15f else 1.0f
+            count++
+        }
+        return count
     }
 
     /** Zero-allocation Dynamic OmniLight3D pool filler for 60–120 FPS rendering. */
@@ -2582,7 +2763,11 @@ class BioRuinWorld {
     fun snapshotHud(): GameHudState = synchronized(lock) {
         val dots = ArrayList<MapEntityDot>(staticProps.size + structures.size + zombies.size + resources.size + 2)
         for (p in staticProps) {
-            if (p.isBuilding) dots.add(MapEntityDot(p.x, p.z, MapDotKind.RUIN, p.collisionRadius))
+            when {
+                p.isBuilding -> dots.add(MapEntityDot(p.x, p.z, MapDotKind.RUIN, p.collisionRadius))
+                p.meshId == MeshId.PINE_TREE -> dots.add(MapEntityDot(p.x, p.z, MapDotKind.TREE, p.collisionRadius))
+                p.meshId == MeshId.MOSSY_BOULDER -> dots.add(MapEntityDot(p.x, p.z, MapDotKind.BOULDER, p.collisionRadius))
+            }
         }
         for (r in resources) {
             val k = when (r.kind) {

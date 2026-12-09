@@ -251,6 +251,8 @@ enum class MapDotKind {
     RESOURCE_SCRAP,
     RESOURCE_CONCRETE,
     RUIN,
+    TREE,
+    BOULDER,
     BLOOD_ZONE
 }
 

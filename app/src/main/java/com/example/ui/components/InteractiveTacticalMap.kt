@@ -56,6 +56,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.engine.ValleyTerrainMath
 import com.example.game.GameHudState
 import com.example.game.MapDotKind
 import com.example.ui.theme.AmberFloodlight
@@ -105,8 +106,28 @@ fun InteractiveRadarMinimap(
                     return Offset(nx * size.width, nz * size.height)
                 }
 
+                // Subtle TLOU valley terrain backdrop & winding dirt trails
+                drawRect(Color(0xFF102017).copy(alpha = 0.72f), Offset.Zero, size)
+                val trailCol = Color(0xFF5A4E3C).copy(alpha = 0.55f)
+                val mainTrailPath = Path()
+                val crossTrailPath = Path()
+                for (step in 0..24) {
+                    val t = -half + (step / 24f) * (half * 2f)
+                    val pMain = toCanvas(ValleyTerrainMath.mainTrailX(t), t)
+                    val pCross = toCanvas(t, ValleyTerrainMath.crossTrailZ(t))
+                    if (step == 0) {
+                        mainTrailPath.moveTo(pMain.x, pMain.y)
+                        crossTrailPath.moveTo(pCross.x, pCross.y)
+                    } else {
+                        mainTrailPath.lineTo(pMain.x, pMain.y)
+                        crossTrailPath.lineTo(pCross.x, pCross.y)
+                    }
+                }
+                drawPath(mainTrailPath, trailCol, style = Stroke(width = 3.2f))
+                drawPath(crossTrailPath, trailCol, style = Stroke(width = 2.6f))
+
                 // Sector grid
-                val gridCol = SteelBorder.copy(alpha = 0.45f)
+                val gridCol = SteelBorder.copy(alpha = 0.35f)
                 for (i in 1..3) {
                     val f = i / 4f
                     drawLine(gridCol, Offset(size.width * f, 0f), Offset(size.width * f, size.height), 1f)
@@ -129,7 +150,9 @@ fun InteractiveRadarMinimap(
                 hud.mapDots.forEach { dot ->
                     val p = toCanvas(dot.x, dot.z)
                     when (dot.kind) {
-                        MapDotKind.RUIN -> drawRect(ConcreteSlate.copy(alpha = 0.36f), Offset(p.x - 2.5f, p.y - 2.5f), Size(5f, 5f))
+                        MapDotKind.RUIN -> drawRect(ConcreteSlate.copy(alpha = 0.42f), Offset(p.x - 2.5f, p.y - 2.5f), Size(5f, 5f))
+                        MapDotKind.TREE -> drawCircle(Color(0xFF2D6A42).copy(alpha = 0.55f), 2.1f, p)
+                        MapDotKind.BOULDER -> drawCircle(Color(0xFF7B857B).copy(alpha = 0.48f), 1.8f, p)
                         MapDotKind.RESOURCE_AMMO -> drawCircle(BioEmerald.copy(alpha = 0.7f), 1.8f, p)
                         MapDotKind.RESOURCE_SCRAP -> drawCircle(ScrapCopper.copy(alpha = 0.7f), 1.8f, p)
                         MapDotKind.RESOURCE_CONCRETE -> drawCircle(FogWhite.copy(alpha = 0.55f), 1.6f, p)
@@ -251,10 +274,34 @@ fun FullInteractiveWorldMapOverlay(
                             return Offset(cx + (wx / worldHalf) * halfSpan, cy + (wz / worldHalf) * halfSpan)
                         }
 
-                        drawRect(SteelCard.copy(alpha = 0.42f), Offset(cx - halfSpan, cy - halfSpan), Size(mapSpan, mapSpan))
-                        drawRect(BioEmerald.copy(alpha = 0.45f), Offset(cx - halfSpan, cy - halfSpan), Size(mapSpan, mapSpan), style = Stroke(2.dp.toPx()))
+                        // Enhanced TLOU Valley topographic terrain surface + elevation contour rings + winding dirt trails
+                        drawRect(Color(0xFF102218).copy(alpha = 0.86f), Offset(cx - halfSpan, cy - halfSpan), Size(mapSpan, mapSpan))
+                        val contourCol = BioEmerald.copy(alpha = 0.10f)
+                        for (ring in 1..4) {
+                            val r = halfSpan * (0.28f + ring * 0.17f)
+                            drawCircle(contourCol, r, Offset(cx, cy), style = Stroke(width = 1.dp.toPx()))
+                        }
+                        val fullTrailCol = Color(0xFF6B5B44).copy(alpha = 0.52f)
+                        val fullMainPath = Path()
+                        val fullCrossPath = Path()
+                        for (step in 0..36) {
+                            val t = -worldHalf + (step / 36f) * (worldHalf * 2f)
+                            val pM = worldToScreen(ValleyTerrainMath.mainTrailX(t), t)
+                            val pC = worldToScreen(t, ValleyTerrainMath.crossTrailZ(t))
+                            if (step == 0) {
+                                fullMainPath.moveTo(pM.x, pM.y)
+                                fullCrossPath.moveTo(pC.x, pC.y)
+                            } else {
+                                fullMainPath.lineTo(pM.x, pM.y)
+                                fullCrossPath.lineTo(pC.x, pC.y)
+                            }
+                        }
+                        drawPath(fullMainPath, fullTrailCol, style = Stroke(width = 7.dp.toPx() * zoom.coerceAtMost(1.8f)))
+                        drawPath(fullCrossPath, fullTrailCol, style = Stroke(width = 5.5.dp.toPx() * zoom.coerceAtMost(1.8f)))
 
-                        val gridCol = SteelBorder.copy(alpha = 0.45f)
+                        drawRect(BioEmerald.copy(alpha = 0.50f), Offset(cx - halfSpan, cy - halfSpan), Size(mapSpan, mapSpan), style = Stroke(2.dp.toPx()))
+
+                        val gridCol = SteelBorder.copy(alpha = 0.34f)
                         for (i in -3..3) {
                             val frac = i / 4f
                             val gx = cx + frac * halfSpan
@@ -283,8 +330,17 @@ fun FullInteractiveWorldMapOverlay(
                             when (dot.kind) {
                                 MapDotKind.RUIN -> if (showRuins) {
                                     val s = (dot.radius / worldHalf) * halfSpan * 1.6f
-                                    drawRect(ConcreteSlate.copy(alpha = 0.36f), Offset(pt.x - s, pt.y - s), Size(s * 2f, s * 2f))
-                                    drawRect(ConcreteSlate.copy(alpha = 0.7f), Offset(pt.x - s, pt.y - s), Size(s * 2f, s * 2f), style = Stroke(1.dp.toPx()))
+                                    drawRect(ConcreteSlate.copy(alpha = 0.38f), Offset(pt.x - s, pt.y - s), Size(s * 2f, s * 2f))
+                                    drawRect(ConcreteSlate.copy(alpha = 0.72f), Offset(pt.x - s, pt.y - s), Size(s * 2f, s * 2f), style = Stroke(1.dp.toPx()))
+                                }
+                                MapDotKind.TREE -> if (showRuins) {
+                                    val r = ((dot.radius / worldHalf) * halfSpan * 1.45f).coerceAtLeast(3.dp.toPx())
+                                    drawCircle(Color(0xFF28693E).copy(alpha = 0.45f), r, pt)
+                                    drawCircle(Color(0xFF4AA868).copy(alpha = 0.55f), r * 0.45f, pt)
+                                }
+                                MapDotKind.BOULDER -> if (showRuins) {
+                                    val r = ((dot.radius / worldHalf) * halfSpan * 1.15f).coerceAtLeast(2.5.dp.toPx())
+                                    drawCircle(Color(0xFF7D897E).copy(alpha = 0.55f), r, pt)
                                 }
                                 MapDotKind.RESOURCE_AMMO -> if (showResources) drawCircle(BioEmerald.copy(alpha = 0.88f), 4f * zoom.coerceAtMost(1.5f), pt)
                                 MapDotKind.RESOURCE_SCRAP -> if (showResources) drawCircle(ScrapCopper.copy(alpha = 0.88f), 4f * zoom.coerceAtMost(1.5f), pt)

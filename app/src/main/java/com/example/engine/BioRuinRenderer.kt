@@ -6,6 +6,7 @@ import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import com.example.game.BioRuinWorld
 import com.example.game.DayPhase
+import com.example.game.GraphicsQuality
 import com.example.game.ResourceKind
 import com.example.game.StructureType
 import com.example.game.ZombieKind
@@ -35,6 +36,7 @@ class BioRuinRenderer(
     private lateinit var shader: PbrShaderProgram
     private lateinit var skyDomeShader: SkyDomeShader
     private lateinit var bloodDecalShader: BloodDecalShader
+    private lateinit var interactiveGrassShader: InteractiveGrassShader
     private lateinit var skinnedHeroShader: SkinnedHeroShader
     private lateinit var heroSkeleton: HeroSkeleton24B
     private lateinit var zombieSkeleton: ZombieSkeleton24B
@@ -62,58 +64,94 @@ class BioRuinRenderer(
     private val fpsSunDir = Vec3(0.35f, 0.80f, 0.50f).normalized()
 
     // Static Pre-Allocated PBR Materials (zero allocation per frame!)
-    private val matRoadHd = StandardMaterial3D(
-        texture = TextureId.ROAD_HD,
-        albedoTint = Color3(0.94f, 0.96f, 0.99f),
-        metallic = 0.08f,
-        roughness = 0.50f,
-        bumpStrength = 0.85f,
-        wetFactor = 1.0f,
-        detailScale = 4.5f
+    private val matValleyTerrain = StandardMaterial3D(
+        texture = TextureId.TERRAIN_GRASS_ALBEDO,
+        albedoTint = Color3(0.95f, 0.98f, 0.92f),
+        metallic = 0.0f,
+        roughness = 0.86f,
+        bumpStrength = 0.72f,
+        wetFactor = 0.90f,
+        detailScale = 0f
     )
     private val matRuinBuilding = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
-        albedoTint = Color3(0.74f, 0.73f, 0.72f),
-        metallic = 0.22f,
-        roughness = 0.68f,
-        bumpStrength = 0.58f,
-        wetFactor = 0.34f
+        albedoTint = Color3(0.68f, 0.73f, 0.65f),
+        metallic = 0.16f,
+        roughness = 0.74f,
+        bumpStrength = 0.62f,
+        wetFactor = 0.26f
+    )
+    private val matPineTree = StandardMaterial3D(
+        texture = TextureId.FOLIAGE_GRASS_PINE,
+        albedoTint = Color3(0.88f, 0.96f, 0.84f),
+        metallic = 0.0f,
+        roughness = 0.86f,
+        bumpStrength = 0.64f,
+        wetFactor = 0.0f
+    )
+    private val matMossyBoulder = StandardMaterial3D(
+        texture = TextureId.TERRAIN_TRAIL_DIRT,
+        albedoTint = Color3(0.80f, 0.86f, 0.78f),
+        metallic = 0.04f,
+        roughness = 0.84f,
+        bumpStrength = 0.78f,
+        wetFactor = 0.14f
+    )
+    private val matFallenLog = StandardMaterial3D(
+        texture = TextureId.TERRAIN_TRAIL_DIRT,
+        albedoTint = Color3(0.72f, 0.63f, 0.50f),
+        metallic = 0.0f,
+        roughness = 0.88f,
+        bumpStrength = 0.76f,
+        wetFactor = 0.10f
+    )
+    private val matValleyHills = StandardMaterial3D(
+        texture = TextureId.FOLIAGE_GRASS_PINE,
+        albedoTint = Color3(0.60f, 0.72f, 0.58f),
+        metallic = 0.0f,
+        roughness = 0.92f,
+        bumpStrength = 0.38f,
+        wetFactor = 0.0f
     )
     private val matWreckedCar = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
-        albedoTint = Color3(0.62f, 0.44f, 0.38f),
-        metallic = 0.64f,
-        roughness = 0.40f,
-        bumpStrength = 0.45f,
-        wetFactor = 0.42f
+        albedoTint = Color3(0.60f, 0.46f, 0.38f),
+        metallic = 0.56f,
+        roughness = 0.48f,
+        bumpStrength = 0.48f,
+        wetFactor = 0.34f
     )
     private val matFortress = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
-        albedoTint = Color3(1.0f, 0.98f, 0.95f),
-        metallic = 0.54f,
-        roughness = 0.38f,
+        albedoTint = Color3(0.95f, 0.94f, 0.90f),
+        metallic = 0.48f,
+        roughness = 0.44f,
         bumpStrength = 0.50f,
-        wetFactor = 0.28f
+        wetFactor = 0.22f
     )
     private val matShelter = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
-        albedoTint = Color3(0.98f, 0.96f, 0.92f),
-        metallic = 0.48f,
-        roughness = 0.40f,
+        albedoTint = Color3(0.96f, 0.94f, 0.90f),
+        metallic = 0.44f,
+        roughness = 0.44f,
         emissionColor = Color3(1.0f, 0.65f, 0.16f),
-        emissionEnergy = 0.24f,
+        emissionEnergy = 0.20f,
         fresnelColor = Color3(0.98f, 0.68f, 0.22f),
-        fresnelStrength = 0.26f,
+        fresnelStrength = 0.18f,
         bumpStrength = 0.50f
     )
+    // Clean military Turret material: original Albedo + Normal texture ONLY, ZERO glow / ZERO Fresnel rim halo!
     private val matTurret = StandardMaterial3D(
         texture = TextureId.TURRET_PBR_DETAIL,
-        albedoTint = Color3(1.0f, 1.0f, 1.0f),
-        metallic = 0.62f,
-        roughness = 0.36f,
-        emissionColor = Color3(0.18f, 0.85f, 1.0f),
-        emissionEnergy = 0.06f,
-        bumpStrength = 0.85f
+        albedoTint = Color3(0.96f, 0.96f, 0.95f),
+        metallic = 0.26f,
+        roughness = 0.64f,
+        emissionColor = Color3(0f, 0f, 0f),
+        emissionEnergy = 0f,
+        fresnelColor = Color3(0f, 0f, 0f),
+        fresnelStrength = 0f,
+        bumpStrength = 0f,
+        wetFactor = 0f
     )
     private val matFloodlightDay = StandardMaterial3D(
         texture = TextureId.FORTRESS_METAL,
@@ -248,9 +286,10 @@ class BioRuinRenderer(
             it.preloadTurretTextures()
         }
         shader = PbrShaderProgram()
-        shader.initRoadInstancing(meshLoader.getMesh(MeshId.GROUND_TILE))
+        shader.initRoadInstancing(meshLoader.getMesh(MeshId.TERRAIN_GRASS_TILE))
         skyDomeShader = SkyDomeShader()
         bloodDecalShader = BloodDecalShader()
+        interactiveGrassShader = InteractiveGrassShader()
         skinnedHeroShader = SkinnedHeroShader()
         val heroSkinnedMesh = skinnedMeshLoader.load("models/velikan_hero_24b.skm2")
         val fpsArmsMesh = skinnedMeshLoader.load("models/velikan_fps_arms.skm2")
@@ -311,24 +350,25 @@ class BioRuinRenderer(
             shader.setFlashlight(flashX, flashY, flashZ, fwd.x, fwd.y, fwd.z, env.flashlightIntensity)
             skinnedHeroShader.setFlashlight(flashX, flashY, flashZ, fwd.x, fwd.y, fwd.z, env.flashlightIntensity)
 
-            // === PASS 1: INSTANCED ULTRA-HD WET URBAN ASPHALT ROAD (1 SINGLE DRAW CALL!) ===
+            // === PASS 1: INSTANCED ULTRA-HD TLOU VALLEY GRASS + WINDING DIRT TRAIL TERRAIN (1 DRAW CALL!) ===
             GLES30.glDisable(GLES30.GL_BLEND)
-            val groundMesh = meshLoader.getMesh(MeshId.GROUND_TILE)
-            val roadTex = textures.getTextureId(TextureId.ROAD_HD)
-            val roadNormalTex = textures.getTextureId(TextureId.ROAD_NORMAL)
+            val groundMesh = meshLoader.getMesh(MeshId.TERRAIN_GRASS_TILE)
+            val grassAlbedoTex = textures.getTextureId(TextureId.TERRAIN_GRASS_ALBEDO)
+            val grassNormalTex = textures.getTextureId(TextureId.TERRAIN_GRASS_NORMAL)
+            val trailDirtTex = textures.getTextureId(TextureId.TERRAIN_TRAIL_DIRT)
             val tileSize = 12f
             val centerTileX = floor(camX / tileSize).toInt()
             val centerTileZ = floor(camZ / tileSize).toInt()
 
             var roadCount = 0
-            for (tz in (centerTileZ - 4)..(centerTileZ + 4)) {
+            for (tz in (centerTileZ - 5)..(centerTileZ + 5)) {
                 val wz = tz * tileSize
-                if (abs(wz) > BioRuinWorld.WORLD_HALF_SIZE + 12f) continue
-                for (tx in (centerTileX - 4)..(centerTileX + 4)) {
+                if (abs(wz) > BioRuinWorld.WORLD_HALF_SIZE + 16f) continue
+                for (tx in (centerTileX - 5)..(centerTileX + 5)) {
                     val wx = tx * tileSize
-                    if (abs(wx) > BioRuinWorld.WORLD_HALF_SIZE + 12f) continue
-                    // 6-Plane View-Frustum Cull skips ~70% of off-screen road tiles!
-                    if (frustum.isSphereVisible(wx, 0f, wz, 9.2f) && roadCount < PbrShaderProgram.MAX_ROAD_INSTANCES) {
+                    if (abs(wx) > BioRuinWorld.WORLD_HALF_SIZE + 16f) continue
+                    // 6-Plane View-Frustum Cull skips ~70% of off-screen terrain tiles!
+                    if (frustum.isSphereVisible(wx, 0f, wz, 9.4f) && roadCount < PbrShaderProgram.MAX_ROAD_INSTANCES) {
                         roadOffsetsXZ[roadCount * 2] = wx
                         roadOffsetsXZ[roadCount * 2 + 1] = wz
                         roadCount++
@@ -336,9 +376,10 @@ class BioRuinRenderer(
                 }
             }
             shader.drawInstancedRoad(
-                groundMesh, roadTex, matRoadHd, env, world.camera.eye,
+                groundMesh, grassAlbedoTex, matValleyTerrain, env, world.camera.eye,
                 lights, lightCount, vp, roadOffsetsXZ, roadCount,
-                roadNormalTex = roadNormalTex
+                roadNormalTex = grassNormalTex,
+                trailDirtTex = trailDirtTex
             )
 
             // === PASS 1B: INSTANCED GLOSSY WET BLOOD POOLS & ARTERIAL SPLATTERS (1 DRAW CALL!) ===
@@ -398,15 +439,43 @@ class BioRuinRenderer(
             GLES30.glDisable(GLES30.GL_BLEND)
             shader.bindEnvironment(env, world.camera.eye, lights, lightCount)
 
-            // 3A. Ruined City Buildings & Abandoned Cars
+            // 3A. Distant 360° Forested Mountain / Valley Hill Perimeter Ring
+            val foliageTex = textures.getTextureId(TextureId.FOLIAGE_GRASS_PINE)
+            val hillRingMesh = meshLoader.getMesh(MeshId.VALLEY_HILL_RING)
+            drawSingle(hillRingMesh, foliageTex, matValleyHills, 0f, 0f, 0f, 0f, 1f, 1f, 1f, vp, 0f)
+
+            // 3A2. Overgrown Ruins, Pacific Northwest Pine Groves, Mossy Boulders, Fallen Logs & Rusted Wrecks
             val fortressTex = textures.getTextureId(TextureId.FORTRESS_METAL)
             for (i in 0 until world.staticProps.size) {
                 val prop = world.staticProps[i]
-                if (abs(prop.x - camX) > 54f || abs(prop.z - camZ) > 54f) continue
-                if (!frustum.isSphereVisible(prop.x, 2.5f, prop.z, prop.collisionRadius + 3.2f)) continue
+                if (abs(prop.x - camX) > 64f || abs(prop.z - camZ) > 64f) continue
+                val cullY = if (prop.meshId == MeshId.PINE_TREE) 4.2f else 2.2f
+                val cullRad = if (prop.meshId == MeshId.PINE_TREE) 5.2f * prop.scaleY else prop.collisionRadius + 3.2f
+                if (!frustum.isSphereVisible(prop.x, cullY, prop.z, cullRad)) continue
                 val mesh = meshLoader.getMesh(prop.meshId)
-                val mat = if (prop.isBuilding) matRuinBuilding else matWreckedCar
-                drawSingle(mesh, fortressTex, mat, prop.x, 0f, prop.z, prop.rotationY, prop.scaleX, prop.scaleY, prop.scaleZ, vp, 0f)
+                when (prop.meshId) {
+                    MeshId.PINE_TREE -> {
+                        // Subtle organic Pacific Northwest pine canopy wind sway!
+                        val sway = sin(time * 1.15f + prop.x * 0.17f + prop.z * 0.13f) * 1.25f
+                        Matrix.setIdentityM(modelMatrix, 0)
+                        Matrix.translateM(modelMatrix, 0, prop.x, 0f, prop.z)
+                        Matrix.rotateM(modelMatrix, 0, prop.rotationY, 0f, 1f, 0f)
+                        Matrix.rotateM(modelMatrix, 0, sway, 0f, 0f, 1f)
+                        Matrix.scaleM(modelMatrix, 0, prop.scaleX, prop.scaleY, prop.scaleZ)
+                        Matrix.multiplyMM(mvpMatrix, 0, vp, 0, modelMatrix, 0)
+                        shader.drawMesh(mesh, foliageTex, matPineTree, modelMatrix, mvpMatrix, 0f)
+                    }
+                    MeshId.MOSSY_BOULDER -> {
+                        drawSingle(mesh, trailDirtTex, matMossyBoulder, prop.x, 0f, prop.z, prop.rotationY, prop.scaleX, prop.scaleY, prop.scaleZ, vp, 0f)
+                    }
+                    MeshId.FALLEN_LOG -> {
+                        drawSingle(mesh, trailDirtTex, matFallenLog, prop.x, 0f, prop.z, prop.rotationY, prop.scaleX, prop.scaleY, prop.scaleZ, vp, 0f)
+                    }
+                    else -> {
+                        val mat = if (prop.isBuilding) matRuinBuilding else matWreckedCar
+                        drawSingle(mesh, fortressTex, mat, prop.x, 0f, prop.z, prop.rotationY, prop.scaleX, prop.scaleY, prop.scaleZ, vp, 0f)
+                    }
+                }
             }
 
             // 3B. Tactical Resource Crates
@@ -424,9 +493,8 @@ class BioRuinRenderer(
                 drawSingle(crateMesh, textures.getTextureId(mat.texture), mat, res.x, bob, res.z, (time * 36f + res.id * 25f) % 360f, 0.82f, 0.82f, 0.82f, vp, 0f)
             }
 
-            // 3C. Built Base Structures (with Original Turret Albedo + Normal Map + Nano Banana PBR Detail!)
+            // 3C. Built Base Structures (Turrets use clean original Albedo + Normal Map with ZERO glow halo!)
             val isDark = world.currentPhase == DayPhase.NIGHT || world.currentPhase == DayPhase.DUSK
-            val turretDetailTex = textures.getTextureId(TextureId.TURRET_PBR_DETAIL)
             for (i in 0 until world.structures.size) {
                 val st = world.structures[i]
                 if (abs(st.x - camX) > 48f || abs(st.z - camZ) > 48f) continue
@@ -437,11 +505,10 @@ class BioRuinRenderer(
                     Matrix.translateM(modelMatrix, 0, st.x, 0f, st.z)
                     Matrix.rotateM(modelMatrix, 0, st.rotationY, 0f, 1f, 0f)
                     Matrix.multiplyMM(mvpMatrix, 0, vp, 0, modelMatrix, 0)
-                    shader.drawMeshWithNormalAndDetail(
+                    shader.drawMeshWithNormalOnly(
                         mesh = mesh,
                         albedoTex = textures.turretAlbedoTexId,
                         normalTex = textures.turretNormalTexId,
-                        detailTex = turretDetailTex,
                         material = matTurret,
                         modelMatrix = modelMatrix,
                         mvpMatrix = mvpMatrix,
@@ -576,7 +643,39 @@ class BioRuinRenderer(
                 )
             }
 
-            // === PASS 3F: SEAMLESS 360° POST-APOCALYPTIC SKY DOME (ZERO BOX SEAMS + EARLY-Z!) ===
+            // === PASS 3E2: DENSE TLOU INTERACTIVE 3D GRASS (MultiMeshInstance3D • WIND + PLAYER & ZOMBIE CONTACT!) ===
+            val grassHalfExtent = when (world.graphicsQuality) {
+                GraphicsQuality.ULTRA -> 27
+                GraphicsQuality.HIGH -> 23
+                GraphicsQuality.BALANCED -> 19
+            }
+            val interactorCount = world.fillGrassInteractors()
+            interactiveGrassShader.drawInteractiveGrass(
+                playerX = world.playerX,
+                playerZ = world.playerZ,
+                worldHalfSize = BioRuinWorld.WORLD_HALF_SIZE,
+                gridHalfExtent = grassHalfExtent,
+                worldTime = time,
+                foliageTexId = foliageTex,
+                vpMatrix = vp,
+                frustum = frustum,
+                env = env,
+                cameraPos = world.camera.eye,
+                flashPosX = flashX,
+                flashPosY = flashY,
+                flashPosZ = flashZ,
+                flashDirX = fwd.x,
+                flashDirY = fwd.y,
+                flashDirZ = fwd.z,
+                lights = lights,
+                lightCount = lightCount,
+                interactorData = world.grassInteractors,
+                interactorCount = interactorCount,
+                staticProps = world.staticProps,
+                structures = world.structures
+            )
+
+            // === PASS 3F: SEAMLESS 360° OVERGROWN PACIFIC NORTHWEST VALLEY SKY DOME (ZERO BOX SEAMS + EARLY-Z!) ===
             skyDomeShader.draw(
                 skyTextureId = textures.getTextureId(TextureId.SKY_DOME),
                 viewMatrix = world.camera.viewMatrix,

@@ -113,7 +113,7 @@ fun MainMenuScreen(viewModel: GameViewModel) {
                         border = BorderStroke(1.dp, BioEmerald.copy(alpha = 0.65f))
                     ) {
                         Text(
-                            text = "VELIKAN FBX 1:1 PURO • ROOT MOTION NATIVO • ILUMINAÇÃO PBR ÚMIDA • TORRETA PBR • v${BuildConfig.VERSION_NAME}",
+                            text = "VALE TLOU PBR • GRAMA 3D INTERATIVA • FBX 1:1 • TORRETA SÓLIDA • v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.labelSmall,
                             color = BioEmerald,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -403,7 +403,7 @@ fun SettingsScreen(viewModel: GameViewModel) {
                         onCheckedChange = { viewModel.toggleHaptics(it) }
                     )
                     Text(
-                        text = "Godot AnimationTree • Velikan FBX 1:1 Puro + Root Motion Nativo (KinemIQ + Offir) • Iluminação & Asfalto Úmido PBR • Torreta 3D PBR (v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE})",
+                        text = "Godot MultiMesh • Vale TLOU PBR + Grama 3D Interativa (Vento & Contato) • Velikan FBX 1:1 • Torretas Sólidas (v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.labelSmall,
                         color = BioCyan
                     )

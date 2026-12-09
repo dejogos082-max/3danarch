@@ -155,6 +155,10 @@ enum class CameraMode(val shortLabelPt: String) {
 enum class TextureId {
     ROAD_HD,
     ROAD_NORMAL,
+    TERRAIN_GRASS_ALBEDO,
+    TERRAIN_GRASS_NORMAL,
+    TERRAIN_TRAIL_DIRT,
+    FOLIAGE_GRASS_PINE,
     OPERATOR_TACTICAL,
     TACTICAL_GEAR,
     WEAPON_GUNMETAL,
@@ -195,6 +199,11 @@ enum class MeshId(val assetPath: String) {
     WRECKED_CAR("models/wrecked_car.obj"),
     RESOURCE_CRATE("models/resource_crate.obj"),
     GROUND_TILE("models/ground_tile.obj"),
+    TERRAIN_GRASS_TILE("models/terrain_grass_tile.obj"),
+    PINE_TREE("models/pine_tree.obj"),
+    MOSSY_BOULDER("models/mossy_boulder.obj"),
+    VALLEY_HILL_RING("models/valley_hill_ring.obj"),
+    FALLEN_LOG("models/fallen_log.obj"),
     BEACON_SPIRE("models/beacon_spire.obj"),
     BULLET_TRACER("models/bullet_tracer.obj")
 }
