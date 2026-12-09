@@ -1,0 +1,22 @@
+INTEGRAR MODELO 3D VELIKAN NO PERSONAGEM PRINCIPAL — BIORUIN 3D
+
+O arquivo velikan.glb deve estar na raiz do repositório. Se não existir, não invente nem substitua por outro modelo; informe que o arquivo precisa ser enviado.
+
+O GLB é um modelo completo com texturas e materiais embutidos (não é apenas uma textura para aplicar sobre o OBJ atual). Contém malha com skin/skeleton, 56 imagens de textura/material e não possui animações prontas.
+
+Analise primeiro o projeto existente. O BioRuin 3D usa renderização própria em OpenGL ES 3.0, meshes OBJ separados para o operador e um ObjMeshLoader. Não substitua o motor nem remova sistemas existentes.
+
+Tarefa:
+1. Integrar velikan.glb como modelo visual do personagem principal, mantendo posição, rotação, escala, câmera, colisões, hitbox, controles, armas, disparo, HP, animação de gameplay e salvamento.
+2. Implementar ou incorporar um carregador glTF 2.0/GLB compatível com Android e OpenGL ES 3.0 que leia geometria, índices, UVs, materiais PBR, texturas embutidas, nós e skin/skeleton necessários. Não tratar o GLB como OBJ nem descartar as texturas.
+3. Usar as texturas e materiais incorporados no GLB, com UVs corretos. Não aplicar os mapas UV do Velikan diretamente às peças OBJ antigas, pois são malhas diferentes.
+4. Como o GLB não contém clips de animação, manter o personagem funcional em movimento. Se viável, animar proceduralmente os ossos do skeleton para idle/caminhada/corrida; caso contrário, integrar temporariamente o modelo visual com a movimentação atual sem quebrar o jogo e informar a limitação.
+5. Ajustar escala, eixo vertical, orientação, ponto de pivô e posição das mãos para que o personagem apareça corretamente em terceira pessoa e não fique cortado/enterrado no chão.
+6. Evitar duplicar o personagem antigo por baixo do novo. Desativar somente a renderização visual antiga do operador após validar o novo modelo; preservar lógica, colisões e gameplay.
+7. Otimizar carregamento e memória: carregar uma vez, cachear recursos GPU, liberar texturas/VAOs/VBOs corretamente e evitar alocações por frame.
+8. Não alterar funcionalidades não relacionadas. Não modificar workflow de GitHub Actions nem configuração de build, salvo se indispensável e explicar antes.
+9. Compilar e corrigir erros. Conferir que o jogo inicia e que o personagem aparece com texturas. Se não for possível testar em runtime, declarar isso explicitamente.
+10. Adicionar atribuição CC BY 4.0 nos créditos/NOTICE do jogo:
+"CODMW2 - Custom Velikan gmod/garry's mod" by Someone (Sketchfab user phamnguyenduyhieu9680), https://sketchfab.com/3d-models/codmw2-custom-velikan-gmodgarrys-mod-26055dbe945549d5afdd4c421a73cc82, licensed under CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+
+Antes de editar, identifique exatamente onde o operador atual é desenhado e como o renderer atribui materiais. Faça a integração mínima e segura. Ao concluir, liste os arquivos alterados, resultado da compilação e quaisquer limitações de animação.
