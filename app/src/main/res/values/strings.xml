@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">BioRuin 3D</string>
+    <string name="menu_subtitle">TIRO E SOBREVIVÊNCIA REALISTA • 1ª &amp; 3ª PESSOA</string>
+    <string name="menu_continue">CONTINUAR SOBREVIVÊNCIA</string>
+    <string name="menu_new_run">NOVA EXPEDIÇÃO</string>
+    <string name="menu_records">DIÁRIO DE RECORDES</string>
+    <string name="menu_settings">AJUSTES</string>
+    <string name="hud_wave">ONDA %1$d</string>
+    <string name="hud_phase_day">DIA • COLETA</string>
+    <string name="hud_phase_dusk">ENTARDECER • ALERTA</string>
+    <string name="hud_phase_night">NOITE • HORDA</string>
+    <string name="hud_phase_dawn">AMANHECER • SEGURO</string>
+    <string name="action_fire">ATIRAR</string>
+    <string name="action_ads">MIRAR</string>
+    <string name="action_reload">RECARREGAR</string>
+    <string name="action_camera">CÂMERA</string>
+    <string name="action_build">ABRIGO</string>
+    <string name="action_craft">CRAFT</string>
+    <string name="build_confirm">POSICIONAR</string>
+    <string name="build_cancel">CANCELAR</string>
+    <string name="map_title">MAPA TÁTICO DO SETOR</string>
+    <string name="map_hint">Toque para marcar Waypoint 3D • Arraste para explorar</string>
+    <string name="craft_title">BANCADA DE CRAFTING TÁTICO</string>
+    <string name="gameover_title">OPERADOR ABATIDO</string>
+    <string name="gameover_retry">REINICIAR EXPEDIÇÃO</string>
+    <string name="gameover_menu">MENU PRINCIPAL</string>
+    <string name="cd_joystick">Joystick virtual de movimento</string>
+    <string name="cd_minimap">Abrir mapa tático interativo</string>
+    <string name="cd_close">Fechar painel</string>
+    <string name="cd_pause">Pausar expedição</string>
+</resources>

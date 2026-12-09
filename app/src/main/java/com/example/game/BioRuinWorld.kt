@@ -1,0 +1,1755 @@
+package com.example.game
+
+import com.example.data.BaseStructureEntity
+import com.example.data.SurvivalSessionEntity
+import com.example.engine.CameraMode
+import com.example.engine.Color3
+import com.example.engine.MeshId
+import com.example.engine.OmniLight3D
+import com.example.engine.Particle3D
+import com.example.engine.ShooterCameraRig3D
+import com.example.engine.Signal
+import com.example.engine.SpringDamper
+import com.example.engine.Vec3
+import com.example.engine.WorldEnvironment3D
+import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.round
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.random.Random
+
+/**
+ * Godot-inspired SceneTree Tactical Zombie Shooter Simulation (1st & 3rd Person).
+ * Features:
+ * - Fully articulated human operator locomotion (Idle/Walk/Sprint/ADS/Recoil/Reload AnimationTree state)
+ * - CameraRig3D with FPS & TPS + SpringArm3D collision avoidance
+ * - RayCast3D automatic firing on zombie crosshair lock + headshot critical multiplier
+ * - 3-weapon arsenal (M4 Assault Rifle, 12G Shotgun, 9mm Pistol) with ammo & reload
+ * - Day/Dusk/Night/Dawn wave cycle, Base Building, Crafting, and Interactive Tactical Map Waypoints
+ */
+class BioRuinWorld {
+
+    companion object {
+        const val WORLD_HALF_SIZE = 54f
+        const val DAY_CYCLE_SECONDS = 90f
+        const val GRID_SNAP = 3.0f
+        const val PLAYER_RADIUS = 0.56f
+    }
+
+    val onAutoSaveSignal = Signal<Pair<SurvivalSessionEntity, List<BaseStructureEntity>>>()
+    val onGameOverSignal = Signal<GameHudState>()
+
+    class ZombieNode(
+        val id: Int,
+        val kind: ZombieKind,
+        var x: Float,
+        var z: Float,
+        var facingY: Float,
+        var hp: Float,
+        val maxHp: Float,
+        var attackCooldown: Float = 0f,
+        var hitFlash: Float = 0f,
+        var animPhase: Float = Random.nextFloat() * 6.28f,
+        var hitFlinch: Float = 0f,
+        var hitZone: Int = 0, // 0=torso, 1=headshot, 2=left shoulder, 3=right shoulder
+        var isDying: Boolean = false,
+        var deathProgress: Float = 0f,
+        var deathLingerTimer: Float = 0f,
+        var deathStyle: Int = 0
+    )
+
+    class StructureNode(
+        val uid: String,
+        val type: StructureType,
+        val x: Float,
+        val z: Float,
+        var rotationY: Float,
+        var hp: Float,
+        val maxHp: Float,
+        var level: Int = 1,
+        var fireCooldown: Float = 0f,
+        var hitFlash: Float = 0f
+    )
+
+    class ResourceNode(
+        val id: Int,
+        val kind: ResourceKind,
+        val x: Float,
+        val z: Float,
+        val amount: Int,
+        val bobPhase: Float = Random.nextFloat() * 6.28f
+    )
+
+    class TracerNode(
+        var x: Float,
+        var y: Float,
+        var z: Float,
+        val vx: Float,
+        val vy: Float,
+        val vz: Float,
+        val yawDeg: Float,
+        val pitchDeg: Float,
+        val fromTurret: Boolean,
+        var life: Float
+    )
+
+    class StaticPropNode(
+        val meshId: MeshId,
+        val x: Float,
+        val z: Float,
+        val rotationY: Float,
+        val scaleX: Float,
+        val scaleY: Float,
+        val scaleZ: Float,
+        val collisionRadius: Float,
+        val isBuilding: Boolean
+    )
+
+    val lock = Any()
+
+    val camera = ShooterCameraRig3D()
+    var environment = WorldEnvironment3D()
+    var graphicsQuality: GraphicsQuality = GraphicsQuality.ULTRA
+    var autoFireEnabled: Boolean = true
+    var lookSensitivity: Float = 0.24f
+
+    // Human Tactical Operator state & TLOU Skeleton3D AnimationTree parameters
+    var playerX = 0f
+    var playerZ = 0f
+    var playerVx = 0f
+    var playerVz = 0f
+    private var prevVx = 0f
+    private var prevVz = 0f
+    var bodyYawDeg = 0f
+    var aimYawOffsetDeg = 0f
+    var stridePhase = 0f
+    var speedRatio = 0f        // 0 = idle, ~0.55 = walk/crouch, 1.0 = sprint
+    var localMoveFwd = 0f      // -1..+1 for 8-way BlendSpace2D Foot IK
+    var localMoveRight = 0f    // -1..+1 for 8-way BlendSpace2D Foot IK
+    var isCrouching = false
+        private set
+    var crouchBlend = 0f
+    var leanPitchDeg = 0f
+    var leanRollDeg = 0f
+    var breathTension = 0f
+    var turnPivotPulse = 0f
+    var headBobX = 0f
+    var headBobY = 0f
+    var playerHp = 120f
+    var playerMaxHp = 120f
+    var stamina = 100f
+    var playerHitFlash = 0f
+    var damageVignette = 0f
+
+    // Framerate-independent Critically Damped Spring-Damper Solvers (60–120 FPS identical physics!)
+    private val crouchSpring = SpringDamper(0f)
+    private val leanPitchSpring = SpringDamper(0f)
+    private val leanRollSpring = SpringDamper(0f)
+    private val breathTensionSpring = SpringDamper(0f)
+    private val joyWorldVec = Vec3()
+
+    // Live FPS & Frame-Time telemetry (lock-free volatile)
+    @Volatile var liveFps: Int = 60
+        private set
+    @Volatile var liveFrameTimeMs: Float = 16.6f
+        private set
+
+    fun reportRenderPerformance(fps: Float, frameMs: Float) {
+        liveFps = round(fps).toInt().coerceIn(1, 240)
+        liveFrameTimeMs = frameMs.coerceIn(1f, 200f)
+    }
+
+    // Pre-allocated zero-GC OmniLight3D pool (8 lights max)
+    val activeLightPool: List<OmniLight3D> = List(8) { OmniLight3D() }
+
+    // Arsenal & Shooting state
+    var activeWeapon = WeaponType.ASSAULT_RIFLE
+    private val magAmmo = mutableMapOf(
+        WeaponType.ASSAULT_RIFLE to WeaponType.ASSAULT_RIFLE.magSize,
+        WeaponType.SHOTGUN to WeaponType.SHOTGUN.magSize,
+        WeaponType.PISTOL to WeaponType.PISTOL.magSize
+    )
+    private val reserveAmmo = mutableMapOf(
+        WeaponType.ASSAULT_RIFLE to WeaponType.ASSAULT_RIFLE.startReserve,
+        WeaponType.SHOTGUN to WeaponType.SHOTGUN.startReserve,
+        WeaponType.PISTOL to WeaponType.PISTOL.startReserve
+    )
+    var isAds = false
+    var isManualFiring = false
+        private set
+    var fireCooldown = 0f
+    var isReloading = false
+    var reloadTimer = 0f
+    var reloadDuration = 1.6f
+    var weaponRecoilAnim = 0f
+    var muzzleFlashTimer = 0f
+    var muzzleFlashPos = Vec3()
+
+    // RayCast3D crosshair lock & hitmarker state
+    var targetLockedZombieId: Int? = null
+    var targetLockedHeadshot: Boolean = false
+    var hitMarkerAlpha: Float = 0f
+    var hitMarkerHeadshot: Boolean = false
+
+    // Survival resources & Crafting upgrades
+    var ammoParts = 40
+    var scrap = 40
+    var concrete = 40
+    var armorLevel = 0
+    var weaponModLevel = 0
+    var reloadLevel = 0
+    var turretLevel = 0
+
+    // Wave & Day/Night cycle
+    var wave = 1
+    var timeOfDay = 0.12f
+    var currentPhase = DayPhase.DAY
+    var zombiesKilled = 0
+    var headshots = 0
+    var survivedTime = 0f
+    var isPaused = false
+    var isGameOver = false
+
+    // Input & Timers
+    private var joyX = 0f
+    private var joyY = 0f
+    private var spawnAccumulator = 0f
+    private var resourceSpawnAccumulator = 0f
+    private var worldTime = 0f
+    private var nextEntityId = 1
+    private var bannerText: String? = null
+    private var bannerDanger: Boolean = false
+    private var bannerTimer: Float = 0f
+
+    // Base Building
+    var buildModeActive = false
+    var selectedStructure = StructureType.BARRICADE_WALL
+    var previewX = 0f
+    var previewZ = 0f
+    var previewValid = false
+
+    // Interactive Tactical Map 3D Waypoint
+    var waypointX: Float? = null
+    var waypointZ: Float? = null
+
+    val staticProps = mutableListOf<StaticPropNode>()
+    val zombies = mutableListOf<ZombieNode>()
+    val structures = mutableListOf<StructureNode>()
+    val resources = mutableListOf<ResourceNode>()
+    val tracers = mutableListOf<TracerNode>()
+    val particles = mutableListOf<Particle3D>()
+
+    init {
+        buildUrbanRuinsLayout()
+        resetNewRun()
+    }
+
+    private fun buildUrbanRuinsLayout() {
+        staticProps.clear()
+        val buildings = listOf(
+            Triple(-26f, -26f, 0f), Triple(26f, -26f, 90f),
+            Triple(-26f, 26f, 180f), Triple(26f, 26f, 270f),
+            Triple(-42f, -6f, 15f), Triple(42f, 8f, 195f),
+            Triple(-8f, -42f, 85f), Triple(10f, 42f, 260f),
+            Triple(-40f, -38f, 45f), Triple(40f, -38f, 135f),
+            Triple(-40f, 38f, 225f), Triple(40f, 38f, 315f),
+            Triple(-19f, 12f, 90f), Triple(19f, -13f, 0f)
+        )
+        buildings.forEachIndexed { idx, (bx, bz, rot) ->
+            val sc = 0.92f + (idx % 3) * 0.16f
+            staticProps.add(
+                StaticPropNode(
+                    meshId = MeshId.RUIN_BUILDING,
+                    x = bx, z = bz, rotationY = rot,
+                    scaleX = sc, scaleY = sc * (0.95f + (idx % 2) * 0.25f), scaleZ = sc,
+                    collisionRadius = 2.65f * sc,
+                    isBuilding = true
+                )
+            )
+        }
+        val cars = listOf(
+            Triple(-11f, -9f, 32f), Triple(12f, 11f, -58f),
+            Triple(-24f, 4f, 88f), Triple(24f, -4f, -94f),
+            Triple(3f, -24f, 12f), Triple(-5f, 25f, 170f),
+            Triple(-31f, -16f, 125f), Triple(31f, 19f, -40f)
+        )
+        cars.forEach { (cx, cz, rot) ->
+            staticProps.add(
+                StaticPropNode(
+                    meshId = MeshId.WRECKED_CAR,
+                    x = cx, z = cz, rotationY = rot,
+                    scaleX = 1.0f, scaleY = 1.0f, scaleZ = 1.0f,
+                    collisionRadius = 1.55f,
+                    isBuilding = false
+                )
+            )
+        }
+    }
+
+    fun resetNewRun() = synchronized(lock) {
+        playerX = 0f
+        playerZ = 0f
+        playerVx = 0f
+        playerVz = 0f
+        prevVx = 0f
+        prevVz = 0f
+        camera.yawDeg = 0f
+        camera.pitchDeg = -4f
+        camera.mode = CameraMode.THIRD_PERSON
+        bodyYawDeg = 0f
+        aimYawOffsetDeg = 0f
+        stridePhase = 0f
+        speedRatio = 0f
+        localMoveFwd = 0f
+        localMoveRight = 0f
+        isCrouching = false
+        crouchBlend = 0f
+        leanPitchDeg = 0f
+        leanRollDeg = 0f
+        breathTension = 0f
+        turnPivotPulse = 0f
+        crouchSpring.reset(0f)
+        leanPitchSpring.reset(0f)
+        leanRollSpring.reset(0f)
+        breathTensionSpring.reset(0f)
+
+        armorLevel = 0
+        weaponModLevel = 0
+        reloadLevel = 0
+        turretLevel = 0
+        playerMaxHp = 120f
+        playerHp = 120f
+        stamina = 100f
+        playerHitFlash = 0f
+        damageVignette = 0f
+
+        activeWeapon = WeaponType.ASSAULT_RIFLE
+        WeaponType.entries.forEach { w ->
+            magAmmo[w] = w.magSize
+            reserveAmmo[w] = w.startReserve
+        }
+        isAds = false
+        isManualFiring = false
+        isReloading = false
+        reloadTimer = 0f
+        fireCooldown = 0f
+        weaponRecoilAnim = 0f
+        muzzleFlashTimer = 0f
+
+        ammoParts = 42
+        scrap = 42
+        concrete = 42
+        wave = 1
+        timeOfDay = 0.12f
+        currentPhase = DayPhase.DAY
+        zombiesKilled = 0
+        headshots = 0
+        survivedTime = 0f
+        isPaused = false
+        isGameOver = false
+        buildModeActive = false
+        waypointX = null
+        waypointZ = null
+
+        zombies.clear()
+        structures.clear()
+        resources.clear()
+        tracers.clear()
+        particles.clear()
+
+        // Forward tactical safe bunker & solar floodlight near central urban avenue
+        structures.add(
+            StructureNode(
+                uid = UUID.randomUUID().toString(),
+                type = StructureType.SHELTER_BUNKER,
+                x = -6f, z = 6f, rotationY = 135f,
+                hp = StructureType.SHELTER_BUNKER.maxHp,
+                maxHp = StructureType.SHELTER_BUNKER.maxHp
+            )
+        )
+        structures.add(
+            StructureNode(
+                uid = UUID.randomUUID().toString(),
+                type = StructureType.SOLAR_FLOODLIGHT,
+                x = -3f, z = 9f, rotationY = 150f,
+                hp = StructureType.SOLAR_FLOODLIGHT.maxHp,
+                maxHp = StructureType.SOLAR_FLOODLIGHT.maxHp
+            )
+        )
+
+        repeat(30) { spawnResourceNode() }
+        // Place 2 initial infected down the avenue ahead so player sees immediate targets
+        zombies.add(ZombieNode(nextEntityId++, ZombieKind.WALKER, 1.5f, 16f, 180f, ZombieKind.WALKER.maxHp, ZombieKind.WALKER.maxHp))
+        zombies.add(ZombieNode(nextEntityId++, ZombieKind.WALKER, -3.5f, 21f, 180f, ZombieKind.WALKER.maxHp, ZombieKind.WALKER.maxHp))
+        repeat(4) { spawnZombie(isNightHorde = false) }
+
+        showBanner("DIA 1 • ARRASTE PARA MIRAR (TIRO AUTOMÁTICO ATIVO)", false, 4.5f)
+        updateDayNightEnvironment()
+    }
+
+    fun restoreFromSnapshot(
+        session: SurvivalSessionEntity,
+        savedStructures: List<BaseStructureEntity>
+    ) = synchronized(lock) {
+        playerX = session.playerX.coerceIn(-WORLD_HALF_SIZE + 4f, WORLD_HALF_SIZE - 4f)
+        playerZ = session.playerZ.coerceIn(-WORLD_HALF_SIZE + 4f, WORLD_HALF_SIZE - 4f)
+        camera.yawDeg = session.cameraYaw
+        bodyYawDeg = session.cameraYaw
+        camera.mode = runCatching { CameraMode.valueOf(session.cameraMode) }.getOrDefault(CameraMode.THIRD_PERSON)
+
+        armorLevel = session.armorLevel
+        weaponModLevel = session.weaponModLevel
+        reloadLevel = session.reloadLevel
+        turretLevel = session.turretLevel
+        playerMaxHp = 120f + armorLevel * 30f
+        playerHp = session.hp.coerceIn(10f, playerMaxHp)
+        stamina = 100f
+
+        activeWeapon = runCatching { WeaponType.valueOf(session.activeWeapon) }.getOrDefault(WeaponType.ASSAULT_RIFLE)
+        magAmmo[WeaponType.ASSAULT_RIFLE] = session.rifleMag
+        reserveAmmo[WeaponType.ASSAULT_RIFLE] = session.rifleReserve
+        magAmmo[WeaponType.SHOTGUN] = session.shotgunMag
+        reserveAmmo[WeaponType.SHOTGUN] = session.shotgunReserve
+        magAmmo[WeaponType.PISTOL] = session.pistolMag
+        reserveAmmo[WeaponType.PISTOL] = session.pistolReserve
+
+        ammoParts = session.ammoParts
+        scrap = session.scrap
+        concrete = session.concrete
+        wave = session.wave.coerceAtLeast(1)
+        timeOfDay = session.timeOfDay.coerceIn(0f, 0.99f)
+        zombiesKilled = session.zombiesKilled
+        headshots = session.headshots
+        isPaused = false
+        isGameOver = false
+        buildModeActive = false
+        isReloading = false
+
+        zombies.clear()
+        tracers.clear()
+        particles.clear()
+        resources.clear()
+        structures.clear()
+
+        savedStructures.forEach { e ->
+            val stType = runCatching { StructureType.valueOf(e.type) }.getOrNull() ?: return@forEach
+            structures.add(
+                StructureNode(
+                    uid = e.uid, type = stType,
+                    x = e.posX, z = e.posZ, rotationY = e.rotationY,
+                    hp = e.hp.coerceIn(1f, e.maxHp), maxHp = e.maxHp, level = e.level
+                )
+            )
+        }
+        repeat(28) { spawnResourceNode() }
+        repeat(4 + wave) { spawnZombie(isNightHorde = currentPhase == DayPhase.NIGHT) }
+        updateDayNightEnvironment()
+        showBanner("EXPEDIÇÃO RETOMADA • ONDA $wave", false, 3.0f)
+    }
+
+    fun setJoystickInput(x: Float, y: Float) = synchronized(lock) {
+        joyX = x.coerceIn(-1f, 1f)
+        joyY = y.coerceIn(-1f, 1f)
+    }
+
+    fun rotateCamera(dx: Float, dy: Float) = synchronized(lock) {
+        if (!isPaused && !isGameOver) {
+            camera.rotateByDrag(dx, dy, lookSensitivity)
+        }
+    }
+
+    fun toggleCameraMode() = synchronized(lock) {
+        camera.mode = if (camera.mode == CameraMode.THIRD_PERSON) {
+            CameraMode.FIRST_PERSON
+        } else {
+            CameraMode.THIRD_PERSON
+        }
+        showBanner("CÂMERA: ${camera.mode.shortLabelPt}", false, 1.8f)
+    }
+
+    fun toggleAds() = synchronized(lock) {
+        isAds = !isAds
+    }
+
+    fun toggleCrouch() = synchronized(lock) {
+        isCrouching = !isCrouching
+    }
+
+    fun setManualFiring(firing: Boolean) = synchronized(lock) {
+        isManualFiring = firing
+    }
+
+    fun selectWeapon(weapon: WeaponType) = synchronized(lock) {
+        if (activeWeapon == weapon) return
+        activeWeapon = weapon
+        isReloading = false
+        reloadTimer = 0f
+        fireCooldown = 0.18f
+    }
+
+    fun triggerReload() = synchronized(lock) {
+        if (isReloading || isGameOver) return
+        val curMag = magAmmo[activeWeapon] ?: 0
+        val curRes = reserveAmmo[activeWeapon] ?: 0
+        if (curMag >= activeWeapon.magSize || curRes <= 0) return
+        isReloading = true
+        reloadDuration = (activeWeapon.reloadSeconds / (1f + reloadLevel * 0.14f)).coerceAtLeast(0.55f)
+        reloadTimer = reloadDuration
+    }
+
+    fun setWaypoint(wx: Float?, wz: Float?) = synchronized(lock) {
+        if (wx == null || wz == null) {
+            waypointX = null; waypointZ = null
+        } else {
+            waypointX = wx.coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
+            waypointZ = wz.coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
+            showBanner("WAYPOINT 3D MARCADO NO SETOR", false, 2.0f)
+        }
+    }
+
+    fun toggleBuildMode(structure: StructureType? = null) = synchronized(lock) {
+        if (structure != null) {
+            selectedStructure = structure
+            buildModeActive = true
+        } else {
+            buildModeActive = !buildModeActive
+        }
+        updateBuildPreview()
+    }
+
+    fun selectStructure(structure: StructureType) = synchronized(lock) {
+        selectedStructure = structure
+        buildModeActive = true
+        updateBuildPreview()
+    }
+
+    fun confirmBuildStructure(): Boolean = synchronized(lock) {
+        if (!buildModeActive || isGameOver) return false
+        updateBuildPreview()
+        if (!previewValid) {
+            showBanner("LOCAL BLOQUEADO OU RECURSOS INSUFICIENTES", true, 2.0f)
+            return false
+        }
+        val st = selectedStructure
+        ammoParts -= st.ammoPartsCost
+        scrap -= st.scrapCost
+        concrete -= st.concreteCost
+        structures.add(
+            StructureNode(
+                uid = UUID.randomUUID().toString(),
+                type = st,
+                x = previewX,
+                z = previewZ,
+                rotationY = round(camera.yawDeg / 45f) * 45f,
+                hp = st.maxHp,
+                maxHp = st.maxHp
+            )
+        )
+        spawnBurst(previewX, 0.8f, previewZ, Color3(0.96f, 0.65f, 0.14f), 14)
+        camera.addShake(0.22f)
+        showBanner("${st.titlePt.uppercase()} POSICIONADO!", false, 2.2f)
+        emitAutoSave()
+        return true
+    }
+
+    fun craftRecipe(recipe: CraftRecipeId): Boolean = synchronized(lock) {
+        if (isGameOver) return false
+        val currentLvl = when (recipe) {
+            CraftRecipeId.BALLISTIC_VEST -> armorLevel
+            CraftRecipeId.WEAPON_MODS -> weaponModLevel
+            CraftRecipeId.TACTICAL_RELOAD -> reloadLevel
+            CraftRecipeId.TURRET_OVERCLOCK -> turretLevel
+            else -> 0
+        }
+        if (!recipe.isConsumable && currentLvl >= recipe.maxLevel) return false
+        val (ca, cs, cc) = recipe.costForLevel(currentLvl)
+        if (ammoParts < ca || scrap < cs || concrete < cc) return false
+
+        ammoParts -= ca
+        scrap -= cs
+        concrete -= cc
+
+        when (recipe) {
+            CraftRecipeId.BALLISTIC_VEST -> {
+                armorLevel++
+                playerMaxHp = 120f + armorLevel * 30f
+                playerHp = min(playerMaxHp, playerHp + 35f)
+                showBanner("COLETE KEVLAR NV.$armorLevel EQUIPADO!", false, 2.4f)
+            }
+            CraftRecipeId.WEAPON_MODS -> {
+                weaponModLevel++
+                showBanner("MUNIÇÃO PERFURANTE NV.$weaponModLevel ATIVA!", false, 2.4f)
+            }
+            CraftRecipeId.TACTICAL_RELOAD -> {
+                reloadLevel++
+                showBanner("RECARGA & MOBILIDADE NV.$reloadLevel!", false, 2.4f)
+            }
+            CraftRecipeId.TURRET_OVERCLOCK -> {
+                turretLevel++
+                showBanner("TORRES AUTOMÁTICAS MK.II NV.$turretLevel!", false, 2.4f)
+            }
+            CraftRecipeId.CRAFT_AMMO_CRATE -> {
+                reserveAmmo[WeaponType.ASSAULT_RIFLE] = (reserveAmmo[WeaponType.ASSAULT_RIFLE] ?: 0) + 90
+                reserveAmmo[WeaponType.SHOTGUN] = (reserveAmmo[WeaponType.SHOTGUN] ?: 0) + 24
+                reserveAmmo[WeaponType.PISTOL] = (reserveAmmo[WeaponType.PISTOL] ?: 0) + 60
+                showBanner("MUNIÇÃO REABASTECIDA PARA TODAS AS ARMAS!", false, 2.4f)
+            }
+            CraftRecipeId.MEDKIT_TRAUMA -> {
+                playerHp = min(playerMaxHp, playerHp + playerMaxHp * 0.70f)
+                showBanner("KIT MÉDICO APLICADO • SAÚDE RESTAURADA", false, 2.2f)
+            }
+            CraftRecipeId.SHELTER_REPAIR_KIT -> {
+                structures.forEach { it.hp = it.maxHp }
+                showBanner("TODAS AS ESTRUTURAS DA BASE REPARADAS!", false, 2.4f)
+            }
+        }
+        emitAutoSave()
+        return true
+    }
+
+    /** Fixed-step Godot _physicsProcess(delta) executed on GL thread. */
+    fun step(rawDt: Float, aspect: Float) = synchronized(lock) {
+        val dt = rawDt.coerceIn(0.001f, 0.05f)
+        worldTime += dt
+
+        if (bannerTimer > 0f) {
+            bannerTimer -= dt
+            if (bannerTimer <= 0f) bannerText = null
+        }
+
+        if (isPaused || isGameOver) {
+            camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction)
+            return
+        }
+
+        survivedTime += dt
+        if (fireCooldown > 0f) fireCooldown = max(0f, fireCooldown - dt)
+        if (playerHitFlash > 0f) playerHitFlash = max(0f, playerHitFlash - dt * 3.5f)
+        if (damageVignette > 0f) damageVignette = max(0f, damageVignette - dt * 2.2f)
+        if (hitMarkerAlpha > 0f) hitMarkerAlpha = max(0f, hitMarkerAlpha - dt * 4.5f)
+        if (muzzleFlashTimer > 0f) muzzleFlashTimer = max(0f, muzzleFlashTimer - dt)
+        weaponRecoilAnim *= exp((-14.5f * dt).toDouble()).toFloat()
+
+        updateReload(dt)
+        updateDayNightCycle(dt)
+        updateOperatorLocomotion(dt)
+        updateResources()
+        updateStructuresAndTurrets(dt)
+        updateZombies(dt)
+        updateTracers(dt)
+        updateParticles(dt)
+
+        // Update FPS/TPS Camera3D BEFORE crosshair RayCast3D so aiming is frame-accurate!
+        camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction)
+
+        updateCrosshairRayCastAndAutoFire()
+        if (buildModeActive) updateBuildPreview()
+
+        val wx = waypointX
+        val wz = waypointZ
+        if (wx != null && wz != null && hypot(wx - playerX, wz - playerZ) < 2.8f) {
+            waypointX = null
+            waypointZ = null
+            showBanner("SETOR DO WAYPOINT ALCANÇADO", false, 2.0f)
+        }
+    }
+
+    private fun updateReload(dt: Float) {
+        if (!isReloading) return
+        reloadTimer -= dt
+        if (reloadTimer <= 0f) {
+            isReloading = false
+            reloadTimer = 0f
+            val curMag = magAmmo[activeWeapon] ?: 0
+            val curRes = reserveAmmo[activeWeapon] ?: 0
+            val needed = activeWeapon.magSize - curMag
+            val loaded = min(needed, curRes)
+            magAmmo[activeWeapon] = curMag + loaded
+            reserveAmmo[activeWeapon] = curRes - loaded
+        }
+    }
+
+    private fun updateOperatorLocomotion(dt: Float) {
+        camera.joystickToWorldXZ(joyX, joyY, joyWorldVec)
+        val wx = joyWorldVec.x
+        val wz = joyWorldVec.z
+        val inputMag = hypot(wx, wz).coerceAtMost(1f)
+
+        // Smooth critically damped crouch posture transition
+        crouchBlend = crouchSpring.step(if (isCrouching) 1f else 0f, 0.14f, dt)
+
+        // Sprinting is only allowed when standing (not crouched & not ADS)
+        val wantsSprint = inputMag > 0.85f && !isAds && !isCrouching && stamina > 6f
+        if (wantsSprint) {
+            stamina = max(0f, stamina - dt * 18f)
+        } else {
+            stamina = min(100f, stamina + dt * (if (isCrouching) 26f else 22f))
+        }
+
+        val crouchSpeedScale = 1f - crouchBlend * 0.40f
+        val walkSpeed = (4.6f + reloadLevel * 0.28f) * (if (isAds) 0.62f else 1f) * crouchSpeedScale
+        val sprintSpeed = 7.4f + reloadLevel * 0.45f
+        val targetSpeed = if (wantsSprint) sprintSpeed else walkSpeed * inputMag
+
+        val dirX = if (inputMag > 0.04f) wx / inputMag else 0f
+        val dirZ = if (inputMag > 0.04f) wz / inputMag else 0f
+
+        // Frame-rate independent weighty acceleration & braking (authentic TLOU momentum!)
+        val accelRate = if (inputMag > 0.04f) 10.5f else 13.5f
+        val accelAlpha = 1f - exp((-accelRate * dt).toDouble()).toFloat()
+        prevVx = playerVx
+        prevVz = playerVz
+        playerVx += (dirX * targetSpeed - playerVx) * accelAlpha
+        playerVz += (dirZ * targetSpeed - playerVz) * accelAlpha
+
+        val actualSpeed = hypot(playerVx, playerVz)
+        speedRatio = (actualSpeed / sprintSpeed).coerceIn(0f, 1f)
+
+        // Project velocity & acceleration onto Body-Local Forward/Right axes for 8-Way IK & Inertia Lean!
+        val bodyRad = Math.toRadians(bodyYawDeg.toDouble())
+        val bFwdX = sin(bodyRad).toFloat()
+        val bFwdZ = cos(bodyRad).toFloat()
+        val bRgtX = -bFwdZ
+        val bRgtZ = bFwdX
+
+        val fwdVel = playerVx * bFwdX + playerVz * bFwdZ
+        val rgtVel = playerVx * bRgtX + playerVz * bRgtZ
+        val normScale = max(actualSpeed, 2.2f)
+        localMoveFwd = (fwdVel / normScale).coerceIn(-1f, 1f)
+        localMoveRight = (rgtVel / normScale).coerceIn(-1f, 1f)
+
+        // Inertia acceleration -> forward start-run lean, hard-stop recovery, & lateral banking!
+        val invDt = 1f / dt.coerceAtLeast(0.004f)
+        val ax = (playerVx - prevVx) * invDt
+        val az = (playerVz - prevVz) * invDt
+        val accelFwd = (ax * bFwdX + az * bFwdZ).coerceIn(-18f, 18f)
+        val accelRgt = (ax * bRgtX + az * bRgtZ).coerceIn(-18f, 18f)
+
+        val targetLeanPitch = (accelFwd * 0.95f + fwdVel * 0.8f).coerceIn(-12f, 16f)
+        val targetLeanRoll = (-accelRgt * 0.85f - camera.lookDeltaYaw * 0.045f * speedRatio - localMoveRight * 5.5f * speedRatio)
+            .coerceIn(-14f, 14f)
+        leanPitchDeg = leanPitchSpring.step(targetLeanPitch, 0.14f, dt)
+        leanRollDeg = leanRollSpring.step(targetLeanRoll, 0.13f, dt)
+
+        // Human stride cadence scales dynamically with ground speed (zero foot sliding with 2-Bone Foot IK!)
+        if (actualSpeed > 0.14f) {
+            val cadenceMult = 1f + crouchBlend * 0.16f
+            stridePhase += dt * (4.1f + actualSpeed * 1.12f) * cadenceMult
+            val bobAmp = (1f - camera.adsBlend * 0.72f) * (1f - crouchBlend * 0.38f)
+            headBobX = cos(stridePhase) * 0.030f * speedRatio * bobAmp
+            headBobY = abs(sin(stridePhase)) * 0.052f * speedRatio * bobAmp
+        } else {
+            val bobDecay = exp((-9f * dt).toDouble()).toFloat()
+            headBobX *= bobDecay
+            headBobY *= bobDecay
+        }
+
+        // Upper-body leads camera yaw; lower body tracks briskly when moving, or executes TLOU Turn-in-Place pivot when idle!
+        var yawDiff = (camera.yawDeg - bodyYawDeg) % 360f
+        if (yawDiff > 180f) yawDiff -= 360f
+        if (yawDiff < -180f) yawDiff += 360f
+
+        if (actualSpeed > 0.25f || isAds) {
+            val alignAlpha = 1f - exp((-12f * dt).toDouble()).toFloat()
+            bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, alignAlpha)
+            turnPivotPulse *= exp((-10f * dt).toDouble()).toFloat()
+        } else if (abs(yawDiff) > 36f) {
+            // Turn-in-place foot pivot!
+            val pivotAlpha = 1f - exp((-8.5f * dt).toDouble()).toFloat()
+            bodyYawDeg = lerpAngleDeg(bodyYawDeg, camera.yawDeg, pivotAlpha)
+            turnPivotPulse = min(1f, turnPivotPulse + dt * 5.5f)
+        } else {
+            turnPivotPulse *= exp((-8f * dt).toDouble()).toFloat()
+        }
+
+        // Recompute upper-body aim offset relative to lower body
+        var postDiff = (camera.yawDeg - bodyYawDeg) % 360f
+        if (postDiff > 180f) postDiff -= 360f
+        if (postDiff < -180f) postDiff += 360f
+        aimYawOffsetDeg = postDiff
+
+        // Combat Breathing Tension (elevates naturally when zombies close in, during night, or low HP!)
+        var closestZombieDist = 30f
+        for (i in 0 until zombies.size) {
+            val z = zombies[i]
+            if (z.isDying) continue
+            val d = hypot(z.x - playerX, z.z - playerZ)
+            if (d < closestZombieDist) closestZombieDist = d
+        }
+        val proximityTension = ((14f - closestZombieDist) / 14f).coerceIn(0f, 1f)
+        val hpTension = (1f - (playerHp / playerMaxHp)).coerceIn(0f, 1f)
+        val nightTension = if (currentPhase == DayPhase.NIGHT) 0.35f else 0f
+        val targetTension = max(proximityTension, max(hpTension * 0.85f, nightTension)).coerceIn(0f, 1f)
+        breathTension = breathTensionSpring.step(targetTension, 0.45f, dt)
+
+        val nextX = (playerX + playerVx * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
+        val nextZ = (playerZ + playerVz * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
+        val resolved = resolveObstacleCollision(nextX, nextZ, PLAYER_RADIUS, collideWalls = false)
+        playerX = resolved.first
+        playerZ = resolved.second
+
+        // Safe shelter passive healing
+        for (i in 0 until structures.size) {
+            val s = structures[i]
+            if (s.type == StructureType.SHELTER_BUNKER && hypot(s.x - playerX, s.z - playerZ) < 6.8f) {
+                if (playerHp < playerMaxHp) {
+                    playerHp = min(playerMaxHp, playerHp + dt * 7.5f)
+                }
+                break
+            }
+        }
+    }
+
+    /** Godot RayCast3D crosshair acquisition + automatic firing on zombies. */
+    private fun updateCrosshairRayCastAndAutoFire() {
+        val hit = castAimRay(activeWeapon.range)
+        if (hit != null) {
+            targetLockedZombieId = hit.zombie.id
+            targetLockedHeadshot = hit.isHeadshot
+        } else {
+            targetLockedZombieId = null
+            targetLockedHeadshot = false
+        }
+
+        val shouldFire = isManualFiring || (autoFireEnabled && hit != null && !buildModeActive)
+        if (!shouldFire || isReloading || fireCooldown > 0f) return
+
+        val curMag = magAmmo[activeWeapon] ?: 0
+        if (curMag <= 0) {
+            triggerReload()
+            return
+        }
+
+        fireActiveWeapon()
+    }
+
+    private data class RayHit(
+        val zombie: ZombieNode,
+        val distance: Float,
+        val hitPos: Vec3,
+        val isHeadshot: Boolean
+    )
+
+    private fun castAimRay(maxRange: Float, spreadYawDeg: Float = 0f, spreadPitchDeg: Float = 0f): RayHit? {
+        val origin = camera.eye
+        val dir = if (spreadYawDeg == 0f && spreadPitchDeg == 0f) {
+            camera.forwardDir
+        } else {
+            val yRad = Math.toRadians((camera.yawDeg + camera.recoilYaw + spreadYawDeg).toDouble())
+            val pRad = Math.toRadians((camera.pitchDeg + camera.recoilPitch + spreadPitchDeg).toDouble())
+            val cp = cos(pRad).toFloat()
+            Vec3(sin(yRad).toFloat() * cp, sin(pRad).toFloat(), cos(yRad).toFloat() * cp)
+        }
+
+        // First find closest wall/building occlusion distance so we don't shoot through buildings
+        var maxDist = maxRange
+        for (prop in staticProps) {
+            if (!prop.isBuilding) continue
+            val t = raySphereXZ(origin.x, origin.z, dir.x, dir.z, prop.x, prop.z, prop.collisionRadius)
+            if (t != null && t > 0.5f && t < maxDist) {
+                maxDist = t
+            }
+        }
+
+        var bestHit: RayHit? = null
+        for (i in 0 until zombies.size) {
+            val z = zombies[i]
+            if (z.isDying) continue
+            val toX = z.x - origin.x
+            val toZ = z.z - origin.z
+            val proj = toX * dir.x + toZ * dir.z
+            if (proj <= 0.35f || proj > maxDist) continue
+
+            val hitX = origin.x + dir.x * proj
+            val hitY = origin.y + dir.y * proj
+            val hitZ = origin.z + dir.z * proj
+
+            val horizErr = hypot(hitX - z.x, hitZ - z.z)
+            val hitRad = z.kind.radius + (if (isAds) 0.14f else 0.24f)
+            val maxH = if (z.kind.isBrute) 2.25f else 1.85f
+            if (horizErr <= hitRad && hitY in 0.05f..maxH) {
+                val headMinY = if (z.kind.isBrute) 1.55f else 1.32f
+                val isHead = hitY >= headMinY
+                if (bestHit == null || proj < bestHit.distance) {
+                    bestHit = RayHit(z, proj, Vec3(hitX, hitY, hitZ), isHead)
+                }
+            }
+        }
+        return bestHit
+    }
+
+    private fun fireActiveWeapon() {
+        val w = activeWeapon
+        val curMag = (magAmmo[w] ?: 0) - 1
+        magAmmo[w] = max(0, curMag)
+        fireCooldown = w.fireInterval
+        weaponRecoilAnim = 1.0f
+        muzzleFlashTimer = 0.055f
+
+        val muzzleX = playerX + camera.forwardDir.x * 0.85f + camera.rightDir.x * 0.18f
+        val muzzleY = (1.46f - crouchBlend * 0.44f) + camera.forwardDir.y * 0.45f
+        val muzzleZ = playerZ + camera.forwardDir.z * 0.85f + camera.rightDir.z * 0.18f
+        muzzleFlashPos.set(muzzleX, muzzleY, muzzleZ)
+
+        val dmgMult = 1f + weaponModLevel * 0.20f
+        // Tactical crouch stabilizes aim spread by 38%!
+        val spreadScale = (if (isAds) 0.42f else 1.0f) * (1f - crouchBlend * 0.38f)
+        var anyHit = false
+        var anyHead = false
+
+        repeat(w.pellets) {
+            val sy = (Random.nextFloat() * 2f - 1f) * w.spreadDeg * spreadScale
+            val sp = (Random.nextFloat() * 2f - 1f) * w.spreadDeg * spreadScale
+            val hit = castAimRay(w.range, sy, sp)
+
+            val endX: Float
+            val endY: Float
+            val endZ: Float
+            if (hit != null) {
+                anyHit = true
+                if (hit.isHeadshot) anyHead = true
+                val crit = if (hit.isHeadshot) 1.75f else 1.0f
+                val dmg = w.damagePerPellet * dmgMult * crit
+                val targetZ = hit.zombie
+                targetZ.hp -= dmg
+                targetZ.hitFlash = 1f
+
+                // Compute localized anatomical hit zone (headshot vs left shoulder vs right shoulder vs center torso)
+                val zRad = Math.toRadians(targetZ.facingY.toDouble())
+                val zRightX = -cos(zRad).toFloat()
+                val zRightZ = sin(zRad).toFloat()
+                val lateralHit = (hit.hitPos.x - targetZ.x) * zRightX + (hit.hitPos.z - targetZ.z) * zRightZ
+                targetZ.hitZone = when {
+                    hit.isHeadshot -> 1
+                    lateralHit < -0.14f -> 2
+                    lateralHit > 0.14f -> 3
+                    else -> 0
+                }
+                targetZ.hitFlinch = if (hit.isHeadshot || w == WeaponType.SHOTGUN) 1.0f else 0.78f
+
+                // Ballistic stagger knockback along shot vector
+                val kb = when {
+                    w == WeaponType.SHOTGUN -> 0.42f
+                    hit.isHeadshot -> 0.24f
+                    else -> 0.14f
+                }
+                targetZ.x += camera.forwardDir.x * kb
+                targetZ.z += camera.forwardDir.z * kb
+
+                endX = hit.hitPos.x
+                endY = hit.hitPos.y
+                endZ = hit.hitPos.z
+                spawnBurst(
+                    endX, endY, endZ,
+                    if (hit.isHeadshot) Color3(1f, 0.82f, 0.22f) else Color3(0.86f, 0.14f, 0.18f),
+                    if (w == WeaponType.SHOTGUN) 3 else 6
+                )
+
+                if (targetZ.hp <= 0f && !targetZ.isDying) {
+                    if (hit.isHeadshot) headshots++
+                    triggerZombieDeathCollapse(targetZ, ballisticKnockback = hit.isHeadshot || w == WeaponType.SHOTGUN)
+                }
+            } else {
+                endX = muzzleX + camera.forwardDir.x * w.range
+                endY = (muzzleY + camera.forwardDir.y * w.range).coerceAtLeast(0.05f)
+                endZ = muzzleZ + camera.forwardDir.z * w.range
+            }
+
+            // Spawn fast luminous 3D bullet tracer
+            val dx = endX - muzzleX
+            val dy = endY - muzzleY
+            val dz = endZ - muzzleZ
+            val len = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(0.5f)
+            val spd = 72f
+            tracers.add(
+                TracerNode(
+                    x = muzzleX + (dx / len) * 0.6f,
+                    y = muzzleY + (dy / len) * 0.6f,
+                    z = muzzleZ + (dz / len) * 0.6f,
+                    vx = (dx / len) * spd,
+                    vy = (dy / len) * spd,
+                    vz = (dz / len) * spd,
+                    yawDeg = Math.toDegrees(atan2(dx.toDouble(), dz.toDouble())).toFloat(),
+                    pitchDeg = -Math.toDegrees(atan2(dy.toDouble(), hypot(dx, dz).toDouble())).toFloat(),
+                    fromTurret = false,
+                    life = (len / spd).coerceIn(0.04f, 0.38f)
+                )
+            )
+        }
+
+        if (anyHit) {
+            hitMarkerAlpha = 1.0f
+            hitMarkerHeadshot = anyHead
+        }
+
+        // Camera recoil kick + subtle horizontal sway
+        val adsRec = if (isAds) 0.65f else 1.0f
+        camera.addRecoil(w.recoilPitch * adsRec, (Random.nextFloat() * 2f - 1f) * 0.45f * adsRec)
+        camera.addShake(if (w == WeaponType.SHOTGUN) 0.26f else 0.08f)
+
+        // Auto-reload if magazine empty
+        if (curMag <= 0 && (reserveAmmo[w] ?: 0) > 0) {
+            triggerReload()
+        }
+    }
+
+    private fun springArmRayFraction(startX: Float, startZ: Float, endX: Float, endZ: Float): Float {
+        val dx = endX - startX
+        val dz = endZ - startZ
+        val len = hypot(dx, dz)
+        if (len < 0.05f) return 1f
+        val dirX = dx / len
+        val dirZ = dz / len
+        var best = 1f
+        for (prop in staticProps) {
+            if (!prop.isBuilding) continue
+            val t = raySphereXZ(startX, startZ, dirX, dirZ, prop.x, prop.z, prop.collisionRadius + 0.45f)
+            if (t != null && t > 0f && t < len) {
+                best = min(best, (t - 0.25f) / len)
+            }
+        }
+        return best.coerceIn(0.28f, 1f)
+    }
+
+    private fun raySphereXZ(ox: Float, oz: Float, dx: Float, dz: Float, cx: Float, cz: Float, r: Float): Float? {
+        val fx = ox - cx
+        val fz = oz - cz
+        val a = dx * dx + dz * dz
+        if (a < 1e-6f) return null
+        val b = 2f * (fx * dx + fz * dz)
+        val c = fx * fx + fz * fz - r * r
+        val disc = b * b - 4f * a * c
+        if (disc < 0f) return null
+        val t = (-b - sqrt(disc)) / (2f * a)
+        return if (t >= 0f) t else null
+    }
+
+    private fun updateDayNightCycle(dt: Float) {
+        val prevPhase = currentPhase
+        timeOfDay += dt / DAY_CYCLE_SECONDS
+        if (timeOfDay >= 1f) {
+            timeOfDay -= 1f
+            wave++
+            ammoParts += 18 + wave * 4
+            scrap += 16 + wave * 4
+            concrete += 14 + wave * 3
+            reserveAmmo[WeaponType.ASSAULT_RIFLE] = (reserveAmmo[WeaponType.ASSAULT_RIFLE] ?: 0) + 45
+            reserveAmmo[WeaponType.SHOTGUN] = (reserveAmmo[WeaponType.SHOTGUN] ?: 0) + 12
+            showBanner("AMANHECEU! ONDA $wave (+MUNIÇÃO E RECURSOS)", false, 4.0f)
+            emitAutoSave()
+        }
+
+        currentPhase = when {
+            timeOfDay < 0.48f -> DayPhase.DAY
+            timeOfDay < 0.60f -> DayPhase.DUSK
+            timeOfDay < 0.90f -> DayPhase.NIGHT
+            else -> DayPhase.DAWN
+        }
+
+        if (prevPhase != currentPhase) {
+            when (currentPhase) {
+                DayPhase.DUSK -> showBanner("ENTARDECER • HORDA SE APROXIMANDO! FORTIFIQUE", true, 4.2f)
+                DayPhase.NIGHT -> {
+                    showBanner("NOITE DA ONDA $wave • LANTERNA TÁTICA ATIVADA!", true, 4.5f)
+                    camera.addShake(0.30f)
+                    val burstCount = (4 + wave * 2).coerceAtMost(11)
+                    repeat(burstCount) { spawnZombie(isNightHorde = true) }
+                }
+                DayPhase.DAWN -> showBanner("AMANHECER • HORDA ENFRAQUECENDO", false, 3.0f)
+                DayPhase.DAY -> Unit
+            }
+        }
+
+        val maxZombies = when (currentPhase) {
+            DayPhase.DAY -> 7 + wave
+            DayPhase.DUSK -> 11 + wave * 2
+            DayPhase.NIGHT -> (18 + wave * 4).coerceAtMost(36)
+            DayPhase.DAWN -> 8 + wave
+        }
+        val spawnInterval = when (currentPhase) {
+            DayPhase.DAY -> 5.2f
+            DayPhase.DUSK -> 3.0f
+            DayPhase.NIGHT -> max(1.1f, 2.5f - wave * 0.16f)
+            DayPhase.DAWN -> 4.5f
+        }
+        spawnAccumulator += dt
+        if (spawnAccumulator >= spawnInterval) {
+            spawnAccumulator = 0f
+            if (zombies.size < maxZombies) {
+                spawnZombie(isNightHorde = currentPhase == DayPhase.NIGHT)
+            }
+        }
+
+        resourceSpawnAccumulator += dt
+        if (resourceSpawnAccumulator >= 2.4f) {
+            resourceSpawnAccumulator = 0f
+            if (resources.size < 34) spawnResourceNode()
+        }
+
+        updateDayNightEnvironment()
+    }
+
+    private fun updateDayNightEnvironment() {
+        val dayEnv = WorldEnvironment3D(
+            sunDirection = Vec3(0.42f, 0.86f, 0.30f).normalized(),
+            sunColor = Color3(1.0f, 0.94f, 0.85f),
+            sunEnergy = 1.72f,
+            skyAmbient = Color3(0.36f, 0.42f, 0.50f),
+            groundAmbient = Color3(0.14f, 0.15f, 0.18f),
+            fogColor = Color3(0.24f, 0.27f, 0.32f),
+            fogDensity = 0.012f,
+            clearColor = Color3(0.14f, 0.17f, 0.22f),
+            exposure = 1.18f
+        )
+        val duskEnv = WorldEnvironment3D(
+            sunDirection = Vec3(0.85f, 0.34f, 0.25f).normalized(),
+            sunColor = Color3(1.0f, 0.48f, 0.22f),
+            sunEnergy = 1.40f,
+            skyAmbient = Color3(0.32f, 0.18f, 0.22f),
+            groundAmbient = Color3(0.10f, 0.08f, 0.09f),
+            fogColor = Color3(0.22f, 0.13f, 0.15f),
+            fogDensity = 0.016f,
+            clearColor = Color3(0.12f, 0.07f, 0.09f),
+            exposure = 1.12f
+        )
+        val nightEnv = WorldEnvironment3D(
+            sunDirection = Vec3(-0.35f, 0.72f, -0.45f).normalized(),
+            sunColor = Color3(0.38f, 0.56f, 0.90f),
+            sunEnergy = 0.58f,
+            skyAmbient = Color3(0.11f, 0.16f, 0.26f),
+            groundAmbient = Color3(0.04f, 0.05f, 0.08f),
+            fogColor = Color3(0.05f, 0.08f, 0.14f),
+            fogDensity = 0.022f,
+            clearColor = Color3(0.03f, 0.05f, 0.09f),
+            exposure = 1.06f
+        )
+        val dawnEnv = WorldEnvironment3D(
+            sunDirection = Vec3(-0.75f, 0.42f, 0.35f).normalized(),
+            sunColor = Color3(0.95f, 0.75f, 0.58f),
+            sunEnergy = 1.18f,
+            skyAmbient = Color3(0.28f, 0.30f, 0.38f),
+            groundAmbient = Color3(0.10f, 0.11f, 0.14f),
+            fogColor = Color3(0.19f, 0.20f, 0.25f),
+            fogDensity = 0.015f,
+            clearColor = Color3(0.10f, 0.11f, 0.16f),
+            exposure = 1.12f
+        )
+
+        environment = when {
+            timeOfDay < 0.42f -> dayEnv
+            timeOfDay < 0.54f -> lerpEnv(dayEnv, duskEnv, (timeOfDay - 0.42f) / 0.12f)
+            timeOfDay < 0.65f -> lerpEnv(duskEnv, nightEnv, (timeOfDay - 0.54f) / 0.11f)
+            timeOfDay < 0.86f -> nightEnv
+            timeOfDay < 0.95f -> lerpEnv(nightEnv, dawnEnv, (timeOfDay - 0.86f) / 0.09f)
+            else -> lerpEnv(dawnEnv, dayEnv, (timeOfDay - 0.95f) / 0.05f)
+        }
+    }
+
+    private fun lerpEnv(a: WorldEnvironment3D, b: WorldEnvironment3D, t: Float): WorldEnvironment3D {
+        val k = t.coerceIn(0f, 1f)
+        val dir = Vec3(
+            a.sunDirection.x + (b.sunDirection.x - a.sunDirection.x) * k,
+            a.sunDirection.y + (b.sunDirection.y - a.sunDirection.y) * k,
+            a.sunDirection.z + (b.sunDirection.z - a.sunDirection.z) * k
+        ).normalized()
+        return WorldEnvironment3D(
+            sunDirection = dir,
+            sunColor = Color3.lerp(a.sunColor, b.sunColor, k),
+            sunEnergy = a.sunEnergy + (b.sunEnergy - a.sunEnergy) * k,
+            skyAmbient = Color3.lerp(a.skyAmbient, b.skyAmbient, k),
+            groundAmbient = Color3.lerp(a.groundAmbient, b.groundAmbient, k),
+            fogColor = Color3.lerp(a.fogColor, b.fogColor, k),
+            fogDensity = a.fogDensity + (b.fogDensity - a.fogDensity) * k,
+            clearColor = Color3.lerp(a.clearColor, b.clearColor, k),
+            exposure = a.exposure + (b.exposure - a.exposure) * k
+        )
+    }
+
+    private fun updateResources() {
+        val iter = resources.iterator()
+        while (iter.hasNext()) {
+            val res = iter.next()
+            if (hypot(res.x - playerX, res.z - playerZ) < 2.25f) {
+                when (res.kind) {
+                    ResourceKind.AMMO_PARTS -> {
+                        ammoParts += res.amount
+                        reserveAmmo[WeaponType.ASSAULT_RIFLE] = (reserveAmmo[WeaponType.ASSAULT_RIFLE] ?: 0) + 12
+                        reserveAmmo[WeaponType.SHOTGUN] = (reserveAmmo[WeaponType.SHOTGUN] ?: 0) + 3
+                        reserveAmmo[WeaponType.PISTOL] = (reserveAmmo[WeaponType.PISTOL] ?: 0) + 10
+                    }
+                    ResourceKind.SCRAP -> scrap += res.amount
+                    ResourceKind.CONCRETE -> concrete += res.amount
+                }
+                val col = when (res.kind) {
+                    ResourceKind.AMMO_PARTS -> Color3(0.12f, 0.94f, 0.62f)
+                    ResourceKind.SCRAP -> Color3(0.94f, 0.56f, 0.22f)
+                    ResourceKind.CONCRETE -> Color3(0.78f, 0.82f, 0.88f)
+                }
+                spawnBurst(res.x, 0.55f, res.z, col, 6)
+                iter.remove()
+            }
+        }
+    }
+
+    private fun updateStructuresAndTurrets(dt: Float) {
+        val sIter = structures.iterator()
+        while (sIter.hasNext()) {
+            val st = sIter.next()
+            if (st.hitFlash > 0f) st.hitFlash = max(0f, st.hitFlash - dt * 4f)
+            if (st.hp <= 0f) {
+                spawnBurst(st.x, 1.0f, st.z, Color3(0.95f, 0.35f, 0.15f), 16)
+                camera.addShake(0.35f)
+                showBanner("${st.type.titlePt.uppercase()} DESTRUÍDO!", true, 2.5f)
+                sIter.remove()
+                continue
+            }
+            if (st.type == StructureType.PLASMA_TURRET) {
+                if (st.fireCooldown > 0f) st.fireCooldown -= dt
+                var target: ZombieNode? = null
+                var bestDist = 18.5f
+                for (z in zombies) {
+                    if (z.isDying) continue
+                    val d = hypot(z.x - st.x, z.z - st.z)
+                    if (d < bestDist) {
+                        bestDist = d
+                        target = z
+                    }
+                }
+                if (target != null) {
+                    val dx = target.x - st.x
+                    val dz = target.z - st.z
+                    val aimDeg = Math.toDegrees(atan2(dx.toDouble(), dz.toDouble())).toFloat()
+                    st.rotationY = lerpAngleDeg(st.rotationY, aimDeg, (dt * 11f).coerceIn(0f, 1f))
+                    if (st.fireCooldown <= 0f) {
+                        val inv = 1f / bestDist.coerceAtLeast(0.01f)
+                        val dmg = 24f * (1f + turretLevel * 0.25f)
+                        target.hp -= dmg
+                        target.hitFlash = 1f
+                        target.hitFlinch = 0.72f
+                        target.hitZone = 0
+                        tracers.add(
+                            TracerNode(
+                                x = st.x + dx * inv * 1.1f, y = 1.32f, z = st.z + dz * inv * 1.1f,
+                                vx = dx * inv * 60f, vy = 0f, vz = dz * inv * 60f,
+                                yawDeg = aimDeg, pitchDeg = 0f,
+                                fromTurret = true,
+                                life = (bestDist / 60f).coerceIn(0.05f, 0.35f)
+                            )
+                        )
+                        if (target.hp <= 0f && !target.isDying) {
+                            triggerZombieDeathCollapse(target, ballisticKnockback = false)
+                        }
+                        st.fireCooldown = max(0.30f, 0.68f / (1f + turretLevel * 0.22f))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun triggerZombieDeathCollapse(z: ZombieNode, ballisticKnockback: Boolean) {
+        z.isDying = true
+        z.deathProgress = 0f
+        z.deathLingerTimer = 1.65f
+        z.deathStyle = if (ballisticKnockback) 0 else 1
+        onZombieKilled(z)
+    }
+
+    private fun updateZombies(dt: Float) {
+        val armorMitigation = (1f - armorLevel * 0.12f).coerceAtLeast(0.4f)
+        val nightSpeedBoost = if (currentPhase == DayPhase.NIGHT) 1.18f else 0.92f
+        val flinchDecay = exp((-6.5f * dt).toDouble()).toFloat()
+
+        val iter = zombies.iterator()
+        while (iter.hasNext()) {
+            val z = iter.next()
+            if (z.hitFlash > 0f) z.hitFlash = max(0f, z.hitFlash - dt * 4f)
+            if (z.hitFlinch > 0.01f) z.hitFlinch *= flinchDecay else z.hitFlinch = 0f
+
+            // Multi-stage TLOU physical collapse animation onto asphalt before cleanup!
+            if (z.isDying) {
+                if (z.deathProgress < 1f) {
+                    z.deathProgress = min(1f, z.deathProgress + dt * 1.35f)
+                } else {
+                    z.deathLingerTimer -= dt
+                    if (z.deathLingerTimer <= 0f) {
+                        iter.remove()
+                    }
+                }
+                continue
+            }
+
+            // Stagger briefly slows zombie gait when taking gunfire hits
+            val staggerSlow = 1f - z.hitFlinch * 0.62f
+            z.animPhase += dt * (4.4f + z.kind.speed * 0.85f) * staggerSlow
+            if (z.attackCooldown > 0f) z.attackCooldown -= dt
+
+            var targetX = playerX
+            var targetZ = playerZ
+            var targetStruct: StructureNode? = null
+            val distPlayer = hypot(playerX - z.x, playerZ - z.z)
+
+            // Tactical crouch slightly reduces zombie aggro pull compared to nearby noisy structures!
+            val stealthFactor = if (isCrouching) 1.22f else 0.80f
+            var bestStructDist = distPlayer * stealthFactor
+            for (i in 0 until structures.size) {
+                val s = structures[i]
+                val ds = hypot(s.x - z.x, s.z - z.z)
+                if (ds < bestStructDist && ds < 14f) {
+                    bestStructDist = ds
+                    targetStruct = s
+                    targetX = s.x
+                    targetZ = s.z
+                }
+            }
+
+            var lightSlow = 1f
+            if (currentPhase == DayPhase.NIGHT || currentPhase == DayPhase.DUSK) {
+                for (i in 0 until structures.size) {
+                    val s = structures[i]
+                    if (s.type == StructureType.SOLAR_FLOODLIGHT && hypot(s.x - z.x, s.z - z.z) < 9.5f) {
+                        lightSlow = 0.74f
+                        break
+                    }
+                }
+            }
+
+            val dx = targetX - z.x
+            val dz = targetZ - z.z
+            val dist = hypot(dx, dz).coerceAtLeast(0.01f)
+            val spd = z.kind.speed * nightSpeedBoost * lightSlow * staggerSlow
+
+            var dirX = dx / dist
+            var dirZ = dz / dist
+            for (i in 0 until staticProps.size) {
+                val prop = staticProps[i]
+                val pdx = z.x - prop.x
+                val pdz = z.z - prop.z
+                val pd = hypot(pdx, pdz)
+                val avoid = prop.collisionRadius + z.kind.radius + 0.85f
+                if (pd < avoid && pd > 0.01f) {
+                    val push = (avoid - pd) / avoid
+                    dirX += (pdx / pd) * push * 2.2f
+                    dirZ += (pdz / pd) * push * 2.2f
+                }
+            }
+            val dLen = hypot(dirX, dirZ).coerceAtLeast(0.01f)
+            dirX /= dLen
+            dirZ /= dLen
+
+            z.facingY = lerpAngleDeg(
+                z.facingY,
+                Math.toDegrees(atan2(dirX.toDouble(), dirZ.toDouble())).toFloat(),
+                1f - exp((-9f * dt).toDouble()).toFloat()
+            )
+            val stopDist = if (targetStruct != null) targetStruct.type.radius + z.kind.radius else PLAYER_RADIUS + z.kind.radius + 0.15f
+
+            if (dist > stopDist) {
+                val nx = z.x + dirX * spd * dt
+                val nz = z.z + dirZ * spd * dt
+                val resolved = resolveObstacleCollision(nx, nz, z.kind.radius, collideWalls = true)
+                z.x = resolved.first
+                z.z = resolved.second
+            } else if (z.attackCooldown <= 0f) {
+                if (targetStruct != null) {
+                    targetStruct.hp -= z.kind.damage
+                    targetStruct.hitFlash = 1f
+                    z.attackCooldown = 1.05f
+                } else {
+                    playerHp -= z.kind.damage * armorMitigation
+                    playerHitFlash = 1f
+                    damageVignette = 1f
+                    camera.addShake(0.36f)
+                    z.attackCooldown = 0.95f
+                    if (playerHp <= 0f) {
+                        playerHp = 0f
+                        isGameOver = true
+                        onGameOverSignal.emit(snapshotHud())
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onZombieKilled(z: ZombieNode) {
+        zombiesKilled++
+        ammoParts += z.kind.ammoPartsReward
+        scrap += z.kind.scrapReward
+        spawnBurst(z.x, 1.0f, z.z, Color3(0.84f, 0.14f, 0.18f), 12)
+        if (Random.nextFloat() < 0.36f) {
+            resources.add(
+                ResourceNode(
+                    id = nextEntityId++,
+                    kind = when (Random.nextInt(3)) {
+                        0 -> ResourceKind.AMMO_PARTS
+                        1 -> ResourceKind.SCRAP
+                        else -> ResourceKind.CONCRETE
+                    },
+                    x = z.x, z = z.z, amount = 6 + wave
+                )
+            )
+        }
+    }
+
+    private fun updateTracers(dt: Float) {
+        val iter = tracers.iterator()
+        while (iter.hasNext()) {
+            val t = iter.next()
+            t.x += t.vx * dt
+            t.y += t.vy * dt
+            t.z += t.vz * dt
+            t.life -= dt
+            if (t.life <= 0f) iter.remove()
+        }
+    }
+
+    private fun updateParticles(dt: Float) {
+        val iter = particles.iterator()
+        while (iter.hasNext()) {
+            val pt = iter.next()
+            pt.life -= dt
+            if (pt.life <= 0f) {
+                iter.remove()
+                continue
+            }
+            pt.position.x += pt.velocity.x * dt
+            pt.position.y = max(0.06f, pt.position.y + pt.velocity.y * dt)
+            pt.position.z += pt.velocity.z * dt
+            pt.velocity.y -= 9.5f * dt
+        }
+    }
+
+    private fun spawnBurst(x: Float, y: Float, z: Float, color: Color3, count: Int) {
+        if (particles.size > 95) return
+        repeat(count) {
+            val a = Random.nextFloat() * (2f * PI.toFloat())
+            val sp = 1.4f + Random.nextFloat() * 3.8f
+            particles.add(
+                Particle3D(
+                    position = Vec3(x, y, z),
+                    velocity = Vec3(cos(a) * sp, 1.8f + Random.nextFloat() * 3.2f, sin(a) * sp),
+                    color = color,
+                    life = 0.35f + Random.nextFloat() * 0.25f,
+                    maxLife = 0.6f,
+                    size = 0.12f + Random.nextFloat() * 0.12f
+                )
+            )
+        }
+    }
+
+    private fun updateBuildPreview() {
+        val rad = Math.toRadians(camera.yawDeg.toDouble())
+        val rawX = playerX + sin(rad).toFloat() * 4.4f
+        val rawZ = playerZ + cos(rad).toFloat() * 4.4f
+        previewX = (round(rawX / GRID_SNAP) * GRID_SNAP).coerceIn(-WORLD_HALF_SIZE + 4f, WORLD_HALF_SIZE - 4f)
+        previewZ = (round(rawZ / GRID_SNAP) * GRID_SNAP).coerceIn(-WORLD_HALF_SIZE + 4f, WORLD_HALF_SIZE - 4f)
+
+        val st = selectedStructure
+        val hasResources = ammoParts >= st.ammoPartsCost && scrap >= st.scrapCost && concrete >= st.concreteCost
+        var blocked = false
+        for (prop in staticProps) {
+            if (hypot(prop.x - previewX, prop.z - previewZ) < prop.collisionRadius + st.radius + 0.4f) {
+                blocked = true; break
+            }
+        }
+        if (!blocked) {
+            for (existing in structures) {
+                if (hypot(existing.x - previewX, existing.z - previewZ) < existing.type.radius + st.radius + 0.25f) {
+                    blocked = true; break
+                }
+            }
+        }
+        previewValid = hasResources && !blocked
+    }
+
+    private fun spawnResourceNode() {
+        repeat(8) {
+            val rx = (Random.nextFloat() * 2f - 1f) * (WORLD_HALF_SIZE - 6f)
+            val rz = (Random.nextFloat() * 2f - 1f) * (WORLD_HALF_SIZE - 6f)
+            if (isPositionClearOfProps(rx, rz, 1.3f)) {
+                val roll = Random.nextFloat()
+                val kind = when {
+                    roll < 0.44f -> ResourceKind.AMMO_PARTS
+                    roll < 0.74f -> ResourceKind.SCRAP
+                    else -> ResourceKind.CONCRETE
+                }
+                resources.add(
+                    ResourceNode(
+                        id = nextEntityId++, kind = kind,
+                        x = rx, z = rz,
+                        amount = 6 + Random.nextInt(5) + wave
+                    )
+                )
+                return
+            }
+        }
+    }
+
+    private fun spawnZombie(isNightHorde: Boolean) {
+        val angle = Random.nextFloat() * (2f * PI.toFloat())
+        val dist = if (isNightHorde) 20f + Random.nextFloat() * 14f else 24f + Random.nextFloat() * 18f
+        val zx = (playerX + cos(angle) * dist).coerceIn(-WORLD_HALF_SIZE + 3f, WORLD_HALF_SIZE - 3f)
+        val zz = (playerZ + sin(angle) * dist).coerceIn(-WORLD_HALF_SIZE + 3f, WORLD_HALF_SIZE - 3f)
+        if (!isPositionClearOfProps(zx, zz, 1.4f)) return
+
+        val roll = Random.nextFloat()
+        val kind = when {
+            wave >= 2 && isNightHorde && roll < (0.14f + wave * 0.03f).coerceAtMost(0.30f) -> ZombieKind.BRUTE
+            isNightHorde && roll < 0.50f -> ZombieKind.RUNNER
+            else -> ZombieKind.WALKER
+        }
+        val hpScale = 1f + (wave - 1) * 0.20f
+        zombies.add(
+            ZombieNode(
+                id = nextEntityId++, kind = kind,
+                x = zx, z = zz, facingY = 0f,
+                hp = kind.maxHp * hpScale, maxHp = kind.maxHp * hpScale
+            )
+        )
+    }
+
+    private fun isPositionClearOfProps(x: Float, z: Float, rad: Float): Boolean {
+        for (p in staticProps) {
+            if (hypot(p.x - x, p.z - z) < p.collisionRadius + rad) return false
+        }
+        return true
+    }
+
+    private fun resolveObstacleCollision(x: Float, z: Float, radius: Float, collideWalls: Boolean): Pair<Float, Float> {
+        var rx = x
+        var rz = z
+        for (p in staticProps) {
+            val dx = rx - p.x
+            val dz = rz - p.z
+            val d = hypot(dx, dz)
+            val minD = p.collisionRadius + radius
+            if (d < minD && d > 0.001f) {
+                val push = minD - d
+                rx += (dx / d) * push
+                rz += (dz / d) * push
+            }
+        }
+        if (collideWalls) {
+            for (s in structures) {
+                val dx = rx - s.x
+                val dz = rz - s.z
+                val d = hypot(dx, dz)
+                val minD = s.type.radius + radius
+                if (d < minD && d > 0.001f) {
+                    val push = minD - d
+                    rx += (dx / d) * push
+                    rz += (dz / d) * push
+                }
+            }
+        }
+        return rx to rz
+    }
+
+    /** Zero-allocation Dynamic OmniLight3D pool filler for 60–120 FPS rendering. */
+    fun fillActiveLights(): Int {
+        val maxLights = when (graphicsQuality) {
+            GraphicsQuality.ULTRA -> 8
+            GraphicsQuality.HIGH -> 6
+            GraphicsQuality.BALANCED -> 4
+        }
+        var count = 0
+        val nightBoost = if (currentPhase == DayPhase.NIGHT) 1.75f else if (currentPhase == DayPhase.DUSK) 1.25f else 0.55f
+
+        // 1. Dynamic Muzzle Flash light when firing!
+        if (muzzleFlashTimer > 0f && count < maxLights) {
+            activeLightPool[count++].set(
+                muzzleFlashPos.x, muzzleFlashPos.y, muzzleFlashPos.z,
+                1.0f, 0.78f, 0.35f, 6.5f, 12.5f
+            )
+        }
+
+        // 2. Tactical Rifle Headlamp / Flashlight beam projected ahead of operator
+        if (count < maxLights) {
+            val beamX = playerX + camera.forwardDir.x * 5.2f
+            val beamZ = playerZ + camera.forwardDir.z * 5.2f
+            activeLightPool[count++].set(
+                beamX, 1.65f - crouchBlend * 0.40f, beamZ,
+                0.96f, 0.98f, 1.0f, 3.2f * nightBoost, 14.5f
+            )
+        }
+
+        // 3. Active Waypoint Beacon light
+        val wx = waypointX
+        val wz = waypointZ
+        if (wx != null && wz != null && count < maxLights) {
+            activeLightPool[count++].set(wx, 2.2f, wz, 0.22f, 0.80f, 1.0f, 2.8f, 10f)
+        }
+
+        // 4. Nearby Solar Floodlights & Safe Shelters (in-place nearest selection, zero list allocation!)
+        for (i in 0 until structures.size) {
+            if (count >= maxLights) break
+            val st = structures[i]
+            val distSq = (st.x - playerX) * (st.x - playerX) + (st.z - playerZ) * (st.z - playerZ)
+            if (distSq > 36f * 36f) continue
+            if (st.type == StructureType.SOLAR_FLOODLIGHT) {
+                activeLightPool[count++].set(st.x, 3.1f, st.z, 1.0f, 0.88f, 0.60f, 4.5f * nightBoost, 17.0f)
+            } else if (st.type == StructureType.SHELTER_BUNKER) {
+                activeLightPool[count++].set(st.x, 2.2f, st.z, 1.0f, 0.68f, 0.25f, 3.2f * nightBoost, 14.0f)
+            }
+        }
+        return count
+    }
+
+    fun emitAutoSave() {
+        val session = SurvivalSessionEntity(
+            id = 1,
+            wave = wave,
+            timeOfDay = timeOfDay,
+            playerX = playerX,
+            playerZ = playerZ,
+            cameraYaw = camera.yawDeg,
+            cameraMode = camera.mode.name,
+            hp = playerHp,
+            maxHp = playerMaxHp,
+            activeWeapon = activeWeapon.name,
+            rifleMag = magAmmo[WeaponType.ASSAULT_RIFLE] ?: 30,
+            rifleReserve = reserveAmmo[WeaponType.ASSAULT_RIFLE] ?: 90,
+            shotgunMag = magAmmo[WeaponType.SHOTGUN] ?: 8,
+            shotgunReserve = reserveAmmo[WeaponType.SHOTGUN] ?: 24,
+            pistolMag = magAmmo[WeaponType.PISTOL] ?: 15,
+            pistolReserve = reserveAmmo[WeaponType.PISTOL] ?: 90,
+            ammoParts = ammoParts,
+            scrap = scrap,
+            concrete = concrete,
+            zombiesKilled = zombiesKilled,
+            headshots = headshots,
+            armorLevel = armorLevel,
+            weaponModLevel = weaponModLevel,
+            reloadLevel = reloadLevel,
+            turretLevel = turretLevel
+        )
+        val structList = structures.map {
+            BaseStructureEntity(
+                uid = it.uid, type = it.type.name,
+                posX = it.x, posZ = it.z, rotationY = it.rotationY,
+                hp = it.hp, maxHp = it.maxHp, level = it.level
+            )
+        }
+        onAutoSaveSignal.emit(session to structList)
+    }
+
+    fun snapshotHud(): GameHudState = synchronized(lock) {
+        val dots = ArrayList<MapEntityDot>(staticProps.size + structures.size + zombies.size + resources.size + 2)
+        for (p in staticProps) {
+            if (p.isBuilding) dots.add(MapEntityDot(p.x, p.z, MapDotKind.RUIN, p.collisionRadius))
+        }
+        for (r in resources) {
+            val k = when (r.kind) {
+                ResourceKind.AMMO_PARTS -> MapDotKind.RESOURCE_AMMO
+                ResourceKind.SCRAP -> MapDotKind.RESOURCE_SCRAP
+                ResourceKind.CONCRETE -> MapDotKind.RESOURCE_CONCRETE
+            }
+            dots.add(MapEntityDot(r.x, r.z, k, 0.7f))
+        }
+        for (s in structures) {
+            val k = when (s.type) {
+                StructureType.SHELTER_BUNKER -> MapDotKind.SHELTER
+                StructureType.PLASMA_TURRET -> MapDotKind.TURRET
+                StructureType.BARRICADE_WALL -> MapDotKind.WALL
+                StructureType.SOLAR_FLOODLIGHT -> MapDotKind.FLOODLIGHT
+            }
+            dots.add(MapEntityDot(s.x, s.z, k, s.type.radius))
+        }
+        var aliveZombies = 0
+        for (z in zombies) {
+            if (z.isDying) continue
+            aliveZombies++
+            dots.add(MapEntityDot(z.x, z.z, if (z.kind.isBrute) MapDotKind.BRUTE else MapDotKind.ZOMBIE, z.kind.radius))
+        }
+        dots.add(MapEntityDot(playerX, playerZ, MapDotKind.PLAYER, 1f))
+
+        var inSafe = false
+        for (s in structures) {
+            if (s.type == StructureType.SHELTER_BUNKER && hypot(s.x - playerX, s.z - playerZ) < 6.8f) {
+                inSafe = true; break
+            }
+        }
+
+        val reloadFrac = if (isReloading && reloadDuration > 0f) {
+            (1f - reloadTimer / reloadDuration).coerceIn(0f, 1f)
+        } else 0f
+
+        GameHudState(
+            wave = wave,
+            dayPhase = currentPhase,
+            timeOfDay = timeOfDay,
+            hp = playerHp,
+            maxHp = playerMaxHp,
+            stamina = stamina,
+            isCrouching = isCrouching,
+            currentFps = liveFps,
+            frameTimeMs = liveFrameTimeMs,
+            cameraMode = camera.mode,
+            cameraYawDeg = camera.yawDeg,
+            activeWeapon = activeWeapon,
+            rifleMag = magAmmo[WeaponType.ASSAULT_RIFLE] ?: 0,
+            rifleReserve = reserveAmmo[WeaponType.ASSAULT_RIFLE] ?: 0,
+            shotgunMag = magAmmo[WeaponType.SHOTGUN] ?: 0,
+            shotgunReserve = reserveAmmo[WeaponType.SHOTGUN] ?: 0,
+            pistolMag = magAmmo[WeaponType.PISTOL] ?: 0,
+            pistolReserve = reserveAmmo[WeaponType.PISTOL] ?: 0,
+            isReloading = isReloading,
+            reloadProgress = reloadFrac,
+            isAds = isAds,
+            isTargetLocked = targetLockedZombieId != null,
+            isHeadshotLocked = targetLockedHeadshot,
+            hitMarkerAlpha = hitMarkerAlpha,
+            hitMarkerHeadshot = hitMarkerHeadshot,
+            damageVignetteAlpha = damageVignette,
+            ammoParts = ammoParts,
+            scrap = scrap,
+            concrete = concrete,
+            zombiesAlive = aliveZombies,
+            zombiesKilled = zombiesKilled,
+            headshots = headshots,
+            structuresCount = structures.size,
+            inSafeZone = inSafe,
+            buildModeActive = buildModeActive,
+            selectedStructure = selectedStructure,
+            canPlacePreview = previewValid,
+            armorLevel = armorLevel,
+            weaponModLevel = weaponModLevel,
+            reloadLevel = reloadLevel,
+            turretLevel = turretLevel,
+            playerX = playerX,
+            playerZ = playerZ,
+            waypointX = waypointX,
+            waypointZ = waypointZ,
+            worldHalfSize = WORLD_HALF_SIZE,
+            mapDots = dots,
+            alertBanner = bannerText,
+            isAlertDanger = bannerDanger,
+            isGameOver = isGameOver,
+            survivedSeconds = survivedTime.toInt()
+        )
+    }
+
+    fun getWorldTime(): Float = worldTime
+
+    private fun showBanner(msg: String, danger: Boolean, duration: Float) {
+        bannerText = msg
+        bannerDanger = danger
+        bannerTimer = duration
+    }
+
+    private fun hypot(dx: Float, dz: Float): Float = sqrt(dx * dx + dz * dz)
+
+    private fun lerpAngleDeg(from: Float, to: Float, t: Float): Float {
+        var diff = (to - from) % 360f
+        if (diff > 180f) diff -= 360f
+        if (diff < -180f) diff += 360f
+        return from + diff * t
+    }
+}

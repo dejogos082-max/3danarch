@@ -1,0 +1,6 @@
+{
+  "name": "BioRuin 3D",
+  "description": "Jogo de tiro 3D realista em tela deitada (1ª e 3ª pessoa) com sobrevivente humano animado, ciclo dia/noite, hordas de zumbis, construção de abrigos, crafting e mapa tático interativo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
