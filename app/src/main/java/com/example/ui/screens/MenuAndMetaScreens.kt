@@ -113,7 +113,7 @@ fun MainMenuScreen(viewModel: GameViewModel) {
                         border = BorderStroke(1.dp, BioEmerald.copy(alpha = 0.65f))
                     ) {
                         Text(
-                            text = "120 FPS • IK 2-OSSOS • FPS & TPS • v${BuildConfig.VERSION_NAME}",
+                            text = "COD MW2 VELIKAN 141K • FOOT-LOCK IK • SKY DOME 360° • v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.labelSmall,
                             color = BioEmerald,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -403,7 +403,7 @@ fun SettingsScreen(viewModel: GameViewModel) {
                         onCheckedChange = { viewModel.toggleHaptics(it) }
                     )
                     Text(
-                        text = "Godot-Style Engine • MultiMesh GPU Instancing + VAOs + Frustum Culling • Skeleton3D 15 Ossos & 2-Bone IK (v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE})",
+                        text = "Godot-Style Engine • COD MW2 Velikan 141K (56 Texturas Originais + PBR) • 24-Bone Foot-Lock IK + Sky Dome 360° (v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.labelSmall,
                         color = BioCyan
                     )

@@ -158,7 +158,13 @@ enum class TextureId {
     TACTICAL_GEAR,
     WEAPON_GUNMETAL,
     ZOMBIE_INFECTED,
-    FORTRESS_METAL
+    FORTRESS_METAL,
+    HERO_SKIN_BEARD,
+    HERO_JACKET_CANVAS,
+    HERO_MICRO_NORMAL,
+    SKY_DOME,
+    BLOOD_DECAL,
+    VELIKAN_BALLISTIC_NORMAL
 }
 
 enum class MeshId(val assetPath: String) {
@@ -243,8 +249,49 @@ class Particle3D(
     var color: Color3 = Color3(1f, 1f, 1f),
     var life: Float = 0f,
     var maxLife: Float = 0.4f,
-    var size: Float = 0.1f
+    var size: Float = 0.1f,
+    var gravity: Float = 9.8f,
+    var bounceFloor: Boolean = false,
+    var isBloodDrop: Boolean = false
 )
+
+/** Persistent glossy wet blood pool or directional arterial splatter on asphalt (zero-GC pooled). */
+class BloodDecal3D(
+    var x: Float = 0f,
+    var z: Float = 0f,
+    var rotY: Float = 0f,
+    var radiusX: Float = 0.35f,
+    var radiusZ: Float = 0.35f,
+    var targetRadiusX: Float = 0.35f,
+    var targetRadiusZ: Float = 0.35f,
+    var growRate: Float = 0f,
+    var alpha: Float = 0.92f,
+    var wetness: Float = 1.0f,
+    var variant: Float = 0f,
+    var age: Float = 0f,
+    var active: Boolean = false,
+    var isKillPool: Boolean = false
+)
+
+/**
+ * World-Space Foot-Locking state for TLOU zero-slide grounded locomotion:
+ * When planted (!isSwinging), worldX & worldZ stay 100% locked to the exact asphalt coordinate.
+ */
+class FootLockState(val isLeft: Boolean) {
+    var worldX: Float = 0f
+    var worldZ: Float = 0f
+    var startX: Float = 0f
+    var startZ: Float = 0f
+    var targetX: Float = 0f
+    var targetZ: Float = 0f
+    var plantedYawDeg: Float = 0f
+    var isSwinging: Boolean = false
+    var swingT: Float = 0f
+    var swingDuration: Float = 0.27f
+    var liftHeight: Float = 0.13f
+    var stepDist: Float = 0f
+    var initialized: Boolean = false
+}
 
 /**
  * Godot-inspired FPS & TPS Camera3D Rig with SpringArm3D obstacle avoidance, ADS zoom,

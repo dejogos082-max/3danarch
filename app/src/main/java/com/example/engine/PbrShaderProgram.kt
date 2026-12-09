@@ -516,7 +516,7 @@ class PbrShaderProgram {
         const val MAX_POINT_LIGHTS = 8
         const val MAX_ROAD_INSTANCES = 96
         const val MAX_SHADOW_INSTANCES = 140
-        const val MAX_PARTICLE_INSTANCES = 160
+        const val MAX_PARTICLE_INSTANCES = 360
 
         private const val PBR_VERTEX_SHADER = """#version 300 es
             precision highp float;

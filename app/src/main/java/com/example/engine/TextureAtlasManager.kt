@@ -12,6 +12,7 @@ import com.example.R
  */
 class TextureAtlasManager(private val context: Context) {
     private val textures = IntArray(TextureId.entries.size)
+    private var velikanTextures = IntArray(0)
     private var maxAniso = 1f
 
     fun preloadAll() {
@@ -28,11 +29,89 @@ class TextureAtlasManager(private val context: Context) {
         loadTexture(TextureId.WEAPON_GUNMETAL, R.drawable.img_tex_weapon_gunmetal_1796795941454)
         loadTexture(TextureId.ZOMBIE_INFECTED, R.drawable.img_tex_zombie_infected_1796794652515)
         loadTexture(TextureId.FORTRESS_METAL, R.drawable.img_tex_fortress_metal_1796794652507)
+        loadTexture(TextureId.HERO_SKIN_BEARD, R.drawable.img_hero_survivor_skin_beard_1796798291758)
+        loadTexture(TextureId.HERO_JACKET_CANVAS, R.drawable.img_hero_survivor_jacket_canvas_1796798291754)
+        loadTexture(TextureId.HERO_MICRO_NORMAL, R.drawable.img_hero_fabric_micro_normal_1796798292794)
+        loadTexture(
+            id = TextureId.SKY_DOME,
+            resId = R.drawable.img_sky_dome_postapoc_1796800103609,
+            wrapS = GLES30.GL_REPEAT,
+            wrapT = GLES30.GL_CLAMP_TO_EDGE
+        )
+        loadTexture(
+            id = TextureId.BLOOD_DECAL,
+            resId = R.drawable.img_blood_splatter_wet_1796800102907,
+            wrapS = GLES30.GL_CLAMP_TO_EDGE,
+            wrapT = GLES30.GL_CLAMP_TO_EDGE
+        )
+        loadTexture(
+            id = TextureId.VELIKAN_BALLISTIC_NORMAL,
+            resId = R.drawable.img_velikan_ballistic_normal_1796803737436
+        )
+    }
+
+    /**
+     * Loads all 56 original lossless full-resolution COD MW2 Velikan textures from assets/velikan/
+     * with trilinear mipmaps and 8x anisotropic filtering, recycling each Bitmap immediately after upload.
+     */
+    fun preloadVelikanTextures(count: Int = 56) {
+        if (velikanTextures.isNotEmpty()) {
+            GLES30.glDeleteTextures(velikanTextures.size, velikanTextures, 0)
+        }
+        val handles = IntArray(count)
+        GLES30.glGenTextures(count, handles, 0)
+        val opts = BitmapFactory.Options().apply {
+            inScaled = false
+        }
+        for (i in 0 until count) {
+            val texId = handles[i]
+            val assetName = if (i < 10) "velikan/tex_0$i.jpg" else "velikan/tex_$i.jpg"
+            val bitmap = try {
+                context.assets.open(assetName).use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (bitmap != null) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                GLES30.glTexParameteri(
+                    GLES30.GL_TEXTURE_2D,
+                    GLES30.GL_TEXTURE_MIN_FILTER,
+                    GLES30.GL_LINEAR_MIPMAP_LINEAR
+                )
+                GLES30.glTexParameteri(
+                    GLES30.GL_TEXTURE_2D,
+                    GLES30.GL_TEXTURE_MAG_FILTER,
+                    GLES30.GL_LINEAR
+                )
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+                if (maxAniso > 1.01f) {
+                    GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
+                }
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+                bitmap.recycle()
+            }
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        velikanTextures = handles
+    }
+
+    fun getVelikanTextureId(index: Int): Int {
+        if (velikanTextures.isEmpty()) return textures[TextureId.OPERATOR_TACTICAL.ordinal]
+        return velikanTextures[index.coerceIn(0, velikanTextures.lastIndex)]
     }
 
     fun getTextureId(id: TextureId): Int = textures[id.ordinal]
 
-    private fun loadTexture(id: TextureId, resId: Int) {
+    private fun loadTexture(
+        id: TextureId,
+        resId: Int,
+        wrapS: Int = GLES30.GL_REPEAT,
+        wrapT: Int = GLES30.GL_REPEAT
+    ) {
         val handle = IntArray(1)
         GLES30.glGenTextures(1, handle, 0)
         val texId = handle[0]
@@ -56,12 +135,12 @@ class TextureAtlasManager(private val context: Context) {
             GLES30.glTexParameteri(
                 GLES30.GL_TEXTURE_2D,
                 GLES30.GL_TEXTURE_WRAP_S,
-                GLES30.GL_REPEAT
+                wrapS
             )
             GLES30.glTexParameteri(
                 GLES30.GL_TEXTURE_2D,
                 GLES30.GL_TEXTURE_WRAP_T,
-                GLES30.GL_REPEAT
+                wrapT
             )
             if (maxAniso > 1.01f) {
                 GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAniso)
@@ -78,6 +157,10 @@ class TextureAtlasManager(private val context: Context) {
     fun release() {
         GLES30.glDeleteTextures(textures.size, textures, 0)
         textures.fill(0)
+        if (velikanTextures.isNotEmpty()) {
+            GLES30.glDeleteTextures(velikanTextures.size, velikanTextures, 0)
+            velikanTextures = IntArray(0)
+        }
     }
 
     companion object {

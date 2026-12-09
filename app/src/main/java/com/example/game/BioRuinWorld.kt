@@ -2,8 +2,11 @@ package com.example.game
 
 import com.example.data.BaseStructureEntity
 import com.example.data.SurvivalSessionEntity
+import com.example.engine.BloodDecal3D
+import com.example.engine.BloodDecalShader
 import com.example.engine.CameraMode
 import com.example.engine.Color3
+import com.example.engine.FootLockState
 import com.example.engine.MeshId
 import com.example.engine.OmniLight3D
 import com.example.engine.Particle3D
@@ -92,12 +95,13 @@ class BioRuinWorld {
         var y: Float,
         var z: Float,
         val vx: Float,
-        val vy: Float,
+        var vy: Float,
         val vz: Float,
         val yawDeg: Float,
-        val pitchDeg: Float,
+        var pitchDeg: Float,
         val fromTurret: Boolean,
-        var life: Float
+        var life: Float,
+        val gravity: Float = 9.8f
     )
 
     class StaticPropNode(
@@ -139,6 +143,10 @@ class BioRuinWorld {
     var leanPitchDeg = 0f
     var leanRollDeg = 0f
     var breathTension = 0f
+    var combatAlertBlend = 0f
+    var weaponSwapProgress = 0f
+    var backpackSwayX = 0f
+    var backpackSwayY = 0f
     var turnPivotPulse = 0f
     var headBobX = 0f
     var headBobY = 0f
@@ -153,7 +161,21 @@ class BioRuinWorld {
     private val leanPitchSpring = SpringDamper(0f)
     private val leanRollSpring = SpringDamper(0f)
     private val breathTensionSpring = SpringDamper(0f)
+    private val combatAlertSpring = SpringDamper(0f)
+    private val backpackSpringX = SpringDamper(0f)
+    private val backpackSpringY = SpringDamper(0f)
+    private var recentCombatTimer = 0f
+    private var pendingWeapon: WeaponType? = null
+    private var weaponSwapDuration = 0.50f
     private val joyWorldVec = Vec3()
+
+    // True World-Space Foot-Locking states (0.000mm sliding on asphalt!)
+    val leftFoot = FootLockState(isLeft = true)
+    val rightFoot = FootLockState(isLeft = false)
+
+    // Pre-allocated zero-GC circular ring pool of 128 persistent wet blood pools & directional splatters
+    val bloodDecals: Array<BloodDecal3D> = Array(BloodDecalShader.MAX_BLOOD_DECALS) { BloodDecal3D() }
+    private var nextBloodDecalIdx = 0
 
     // Live FPS & Frame-Time telemetry (lock-free volatile)
     @Volatile var liveFps: Int = 60
@@ -314,11 +336,20 @@ class BioRuinWorld {
         leanPitchDeg = 0f
         leanRollDeg = 0f
         breathTension = 0f
+        combatAlertBlend = 0f
+        weaponSwapProgress = 0f
+        backpackSwayX = 0f
+        backpackSwayY = 0f
+        recentCombatTimer = 0f
+        pendingWeapon = null
         turnPivotPulse = 0f
         crouchSpring.reset(0f)
         leanPitchSpring.reset(0f)
         leanRollSpring.reset(0f)
         breathTensionSpring.reset(0f)
+        combatAlertSpring.reset(0f)
+        backpackSpringX.reset(0f)
+        backpackSpringY.reset(0f)
 
         armorLevel = 0
         weaponModLevel = 0
@@ -363,6 +394,8 @@ class BioRuinWorld {
         resources.clear()
         tracers.clear()
         particles.clear()
+        clearBloodDecals()
+        resetFeetToPlayer()
 
         // Forward tactical safe bunker & solar floodlight near central urban avenue
         structures.add(
@@ -435,8 +468,10 @@ class BioRuinWorld {
         zombies.clear()
         tracers.clear()
         particles.clear()
+        clearBloodDecals()
         resources.clear()
         structures.clear()
+        resetFeetToPlayer()
 
         savedStructures.forEach { e ->
             val stType = runCatching { StructureType.valueOf(e.type) }.getOrNull() ?: return@forEach
@@ -480,6 +515,8 @@ class BioRuinWorld {
 
     fun toggleCrouch() = synchronized(lock) {
         isCrouching = !isCrouching
+        // Physical impulse to survivor backpack when dropping into or rising from tactical crouch!
+        backpackSpringY.impulse(if (isCrouching) -3.4f else 2.8f)
     }
 
     fun setManualFiring(firing: Boolean) = synchronized(lock) {
@@ -487,11 +524,15 @@ class BioRuinWorld {
     }
 
     fun selectWeapon(weapon: WeaponType) = synchronized(lock) {
-        if (activeWeapon == weapon) return
-        activeWeapon = weapon
+        if (activeWeapon == weapon && pendingWeapon == null) return
+        if (pendingWeapon == weapon) return
+        // Launch smooth TLOU animated holster/sling -> swap -> draw choreography!
+        pendingWeapon = weapon
+        weaponSwapProgress = 0.001f
         isReloading = false
         reloadTimer = 0f
-        fireCooldown = 0.18f
+        fireCooldown = 0.25f
+        backpackSpringX.impulse(-1.8f)
     }
 
     fun triggerReload() = synchronized(lock) {
@@ -635,8 +676,10 @@ class BioRuinWorld {
         if (damageVignette > 0f) damageVignette = max(0f, damageVignette - dt * 2.2f)
         if (hitMarkerAlpha > 0f) hitMarkerAlpha = max(0f, hitMarkerAlpha - dt * 4.5f)
         if (muzzleFlashTimer > 0f) muzzleFlashTimer = max(0f, muzzleFlashTimer - dt)
+        if (recentCombatTimer > 0f) recentCombatTimer = max(0f, recentCombatTimer - dt)
         weaponRecoilAnim *= exp((-14.5f * dt).toDouble()).toFloat()
 
+        updateWeaponSwap(dt)
         updateReload(dt)
         updateDayNightCycle(dt)
         updateOperatorLocomotion(dt)
@@ -645,6 +688,7 @@ class BioRuinWorld {
         updateZombies(dt)
         updateTracers(dt)
         updateParticles(dt)
+        updateBloodDecals(dt)
 
         // Update FPS/TPS Camera3D BEFORE crosshair RayCast3D so aiming is frame-accurate!
         camera.update(playerX, playerZ, headBobX, headBobY, crouchBlend, isAds, dt, aspect, ::springArmRayFraction)
@@ -658,6 +702,27 @@ class BioRuinWorld {
             waypointX = null
             waypointZ = null
             showBanner("SETOR DO WAYPOINT ALCANÇADO", false, 2.0f)
+        }
+    }
+
+    private fun updateWeaponSwap(dt: Float) {
+        if (weaponSwapProgress <= 0f) return
+        val prev = weaponSwapProgress
+        weaponSwapProgress += dt / weaponSwapDuration
+        // Switch equipped firearm seamlessly at exact holster/backpack sling apex (0.50)!
+        if (prev < 0.5f && weaponSwapProgress >= 0.5f) {
+            pendingWeapon?.let {
+                activeWeapon = it
+                pendingWeapon = null
+                backpackSpringY.impulse(2.2f)
+            }
+        }
+        if (weaponSwapProgress >= 1f) {
+            weaponSwapProgress = 0f
+            pendingWeapon?.let {
+                activeWeapon = it
+                pendingWeapon = null
+            }
         }
     }
 
@@ -789,11 +854,31 @@ class BioRuinWorld {
         val targetTension = max(proximityTension, max(hpTension * 0.85f, nightTension)).coerceIn(0f, 1f)
         breathTension = breathTensionSpring.step(targetTension, 0.45f, dt)
 
+        // TLOU Relaxed Low-Ready <-> High-Ready Combat Alert Posture Blending!
+        val targetAlert = when {
+            isAds || isManualFiring || recentCombatTimer > 0f || targetLockedZombieId != null -> 1f
+            closestZombieDist < 16f -> ((16f - closestZombieDist) / 7f).coerceIn(0.35f, 1f)
+            currentPhase == DayPhase.NIGHT -> 0.45f
+            else -> 0f
+        }
+        combatAlertBlend = combatAlertSpring.step(targetAlert, 0.22f, dt)
+
+        // Physical Secondary Motion on Survivor Backpack (2D Critically Damped Spring-Damper!)
+        val targetPackX = (-accelRgt * 0.045f - camera.lookDeltaYaw * 0.0022f - sin(stridePhase) * 0.14f * speedRatio)
+            .coerceIn(-0.85f, 0.85f)
+        val targetPackY = (abs(sin(stridePhase)) * 0.28f * speedRatio - accelFwd * 0.032f)
+            .coerceIn(-0.85f, 0.85f)
+        backpackSwayX = backpackSpringX.step(targetPackX, 0.16f, dt)
+        backpackSwayY = backpackSpringY.step(targetPackY, 0.14f, dt)
+
         val nextX = (playerX + playerVx * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
         val nextZ = (playerZ + playerVz * dt).coerceIn(-WORLD_HALF_SIZE + 2f, WORLD_HALF_SIZE - 2f)
         val resolved = resolveObstacleCollision(nextX, nextZ, PLAYER_RADIUS, collideWalls = false)
         playerX = resolved.first
         playerZ = resolved.second
+
+        // Solve exact World-Space Foot-Locking AFTER player root moves (guarantees 0.000mm foot sliding!)
+        updateFootLocking(dt, actualSpeed)
 
         // Safe shelter passive healing
         for (i in 0 until structures.size) {
@@ -807,19 +892,233 @@ class BioRuinWorld {
         }
     }
 
+    private fun resetFeetToPlayer() {
+        val rad = Math.toRadians(bodyYawDeg.toDouble())
+        val cosY = cos(rad).toFloat()
+        val sinY = sin(rad).toFloat()
+        initSingleFoot(leftFoot, 0.118f, 0.085f, cosY, sinY)
+        initSingleFoot(rightFoot, -0.118f, -0.075f, cosY, sinY)
+    }
+
+    private fun initSingleFoot(foot: FootLockState, lx: Float, lz: Float, cosY: Float, sinY: Float) {
+        val wx = playerX + lx * cosY + lz * sinY
+        val wz = playerZ - lx * sinY + lz * cosY
+        foot.worldX = wx
+        foot.worldZ = wz
+        foot.startX = wx
+        foot.startZ = wz
+        foot.targetX = wx
+        foot.targetZ = wz
+        foot.plantedYawDeg = bodyYawDeg
+        foot.isSwinging = false
+        foot.swingT = 0f
+        foot.initialized = true
+    }
+
+    /**
+     * World-Space Foot-Locking Locomotion Solver:
+     * - Planted boots NEVER move their world (X, Z) coordinate (0.000mm sliding!).
+     * - Velocity-predicted alternating steps trigger cleanly when pelvis moves past stride threshold
+     *   or during idle turn-in-place pivots.
+     * - Emits realistic wet asphalt splashes & dust puffs right at each boot's exact heel-strike coordinate!
+     */
+    private fun updateFootLocking(dt: Float, actualSpeed: Float) {
+        if (!leftFoot.initialized || !rightFoot.initialized) {
+            resetFeetToPlayer()
+            return
+        }
+        // If player teleported or snapped far, re-anchor cleanly
+        if (hypot(leftFoot.worldX - playerX, leftFoot.worldZ - playerZ) > 1.85f ||
+            hypot(rightFoot.worldX - playerX, rightFoot.worldZ - playerZ) > 1.85f
+        ) {
+            resetFeetToPlayer()
+            return
+        }
+
+        val rad = Math.toRadians(bodyYawDeg.toDouble())
+        val cosY = cos(rad).toFloat()
+        val sinY = sin(rad).toFloat()
+
+        // Compute ideal world rest spot for each foot
+        val stanceW = 0.118f + crouchBlend * 0.044f
+        val stanceF = 0.082f * (1f + crouchBlend * 0.65f)
+        val leadT = if (actualSpeed > 0.15f) (0.145f + speedRatio * 0.055f) * (1f - crouchBlend * 0.15f) else 0f
+
+        val lRestX = playerX + stanceW * cosY + stanceF * sinY
+        val lRestZ = playerZ - stanceW * sinY + stanceF * cosY
+        val rRestX = playerX - stanceW * cosY - stanceF * sinY
+        val rRestZ = playerZ + stanceW * sinY - stanceF * cosY
+
+        val lIdealX = lRestX + playerVx * leadT
+        val lIdealZ = lRestZ + playerVz * leadT
+        val rIdealX = rRestX + playerVx * leadT
+        val rIdealZ = rRestZ + playerVz * leadT
+
+        // Step distance errors from planted boot to ideal stance position
+        val lErr = hypot(lIdealX - leftFoot.worldX, lIdealZ - leftFoot.worldZ)
+        val rErr = hypot(rIdealX - rightFoot.worldX, rIdealZ - rightFoot.worldZ)
+        val lYawErr = abs(wrapAngleDeg(leftFoot.plantedYawDeg - bodyYawDeg))
+        val rYawErr = abs(wrapAngleDeg(rightFoot.plantedYawDeg - bodyYawDeg))
+
+        val stepThreshold = if (actualSpeed < 0.16f) {
+            0.20f
+        } else {
+            (0.28f + speedRatio * 0.26f) * (1f - crouchBlend * 0.22f)
+        }
+
+        // Advance active swings first
+        advanceSwingingFoot(leftFoot, lRestX, lRestZ, leadT, dt, actualSpeed)
+        advanceSwingingFoot(rightFoot, rRestX, rRestZ, leadT, dt, actualSpeed)
+
+        // Check if either planted foot needs to take a real world step (prefer the foot with larger error)
+        val lWantsStep = !leftFoot.isSwinging && (lErr > stepThreshold || (lYawErr > 32f && actualSpeed < 0.35f))
+        val rWantsStep = !rightFoot.isSwinging && (rErr > stepThreshold || (rYawErr > 32f && actualSpeed < 0.35f))
+
+        if (lWantsStep && (!rWantsStep || lErr >= rErr)) {
+            if (!rightFoot.isSwinging || rightFoot.swingT > 0.64f || lErr > 0.72f) {
+                beginFootStep(leftFoot, lRestX, lRestZ, leadT, actualSpeed)
+            }
+        } else if (rWantsStep) {
+            if (!leftFoot.isSwinging || leftFoot.swingT > 0.64f || rErr > 0.72f) {
+                beginFootStep(rightFoot, rRestX, rRestZ, leadT, actualSpeed)
+            }
+        }
+
+        // Hard anatomical safety leash ONLY if a wall push ever separates planted foot > 0.85m
+        clampPlantedFootReach(leftFoot)
+        clampPlantedFootReach(rightFoot)
+    }
+
+    private fun beginFootStep(
+        foot: FootLockState,
+        restX: Float,
+        restZ: Float,
+        leadT: Float,
+        actualSpeed: Float
+    ) {
+        val predT = leadT + (if (actualSpeed > 0.25f) 0.055f else 0f)
+        var tx = restX + playerVx * predT
+        var tz = restZ + playerVz * predT
+        // Clamp landing target within natural anatomical leg reach from pelvis
+        val dx = tx - playerX
+        val dz = tz - playerZ
+        val d = hypot(dx, dz)
+        val maxStepReach = 0.62f * (1f - crouchBlend * 0.18f)
+        if (d > maxStepReach && d > 0.001f) {
+            tx = playerX + (dx / d) * maxStepReach
+            tz = playerZ + (dz / d) * maxStepReach
+        }
+
+        foot.startX = foot.worldX
+        foot.startZ = foot.worldZ
+        foot.targetX = tx
+        foot.targetZ = tz
+        foot.stepDist = hypot(tx - foot.startX, tz - foot.startZ)
+        foot.swingDuration = (0.30f - speedRatio * 0.115f + crouchBlend * 0.055f).coerceIn(0.165f, 0.35f)
+        foot.liftHeight = (0.085f + speedRatio * 0.145f + (foot.stepDist * 0.08f).coerceAtMost(0.06f)) *
+            (1f - crouchBlend * 0.32f)
+        foot.plantedYawDeg = bodyYawDeg
+        foot.swingT = 0f
+        foot.isSwinging = true
+    }
+
+    private fun advanceSwingingFoot(
+        foot: FootLockState,
+        restX: Float,
+        restZ: Float,
+        leadT: Float,
+        dt: Float,
+        actualSpeed: Float
+    ) {
+        if (!foot.isSwinging) return
+        foot.swingT += dt / foot.swingDuration.coerceAtLeast(0.08f)
+
+        // Allow subtle mid-air target tracking during first 55% of swing if player pivots direction,
+        // then freeze the exact landing coordinate during final 45% for a crisp, zero-slide heel strike!
+        if (foot.swingT < 0.55f && actualSpeed > 0.2f) {
+            val predT = leadT + 0.045f
+            var newTx = restX + playerVx * predT
+            var newTz = restZ + playerVz * predT
+            val dx = newTx - playerX
+            val dz = newTz - playerZ
+            val d = hypot(dx, dz)
+            val maxR = 0.62f * (1f - crouchBlend * 0.18f)
+            if (d > maxR && d > 0.001f) {
+                newTx = playerX + (dx / d) * maxR
+                newTz = playerZ + (dz / d) * maxR
+            }
+            val trackAlpha = (dt * 10f).coerceIn(0f, 1f)
+            foot.targetX += (newTx - foot.targetX) * trackAlpha
+            foot.targetZ += (newTz - foot.targetZ) * trackAlpha
+            foot.plantedYawDeg = lerpAngleDeg(foot.plantedYawDeg, bodyYawDeg, trackAlpha)
+        }
+
+        if (foot.swingT >= 1f) {
+            foot.worldX = foot.targetX
+            foot.worldZ = foot.targetZ
+            foot.swingT = 0f
+            foot.isSwinging = false
+            // Grounded physical heel-strike feedback: backpack micro-bounce + wet asphalt splash & dust!
+            if (foot.stepDist > 0.14f) {
+                backpackSpringY.impulse(-0.65f - speedRatio * 1.15f)
+                spawnFootstepSplash(foot.worldX, foot.worldZ, speedRatio, crouchBlend)
+            }
+        } else {
+            val u = foot.swingT.coerceIn(0f, 1f)
+            val s = u * u * (3f - 2f * u)
+            foot.worldX = foot.startX + (foot.targetX - foot.startX) * s
+            foot.worldZ = foot.startZ + (foot.targetZ - foot.startZ) * s
+        }
+    }
+
+    private fun clampPlantedFootReach(foot: FootLockState) {
+        if (foot.isSwinging) return
+        val dx = foot.worldX - playerX
+        val dz = foot.worldZ - playerZ
+        val d = hypot(dx, dz)
+        val maxPlanted = 0.84f
+        if (d > maxPlanted && d > 0.001f) {
+            foot.worldX = playerX + (dx / d) * maxPlanted
+            foot.worldZ = playerZ + (dz / d) * maxPlanted
+        }
+    }
+
+    private fun spawnFootstepSplash(wx: Float, wz: Float, speed: Float, crouch: Float) {
+        if (particles.size > 290) return
+        val count = if (crouch > 0.5f) 2 else if (speed > 0.72f) 6 else 3
+        val intensity = (0.45f + speed * 0.85f) * (1f - crouch * 0.45f)
+        repeat(count) { idx ->
+            val a = Random.nextFloat() * (2f * PI.toFloat())
+            val sp = (0.55f + Random.nextFloat() * 1.35f) * intensity
+            val isWater = idx % 2 == 0
+            particles.add(
+                Particle3D(
+                    position = Vec3(wx + (Random.nextFloat() - 0.5f) * 0.08f, 0.04f, wz + (Random.nextFloat() - 0.5f) * 0.08f),
+                    velocity = Vec3(cos(a) * sp, (0.75f + Random.nextFloat() * 1.15f) * intensity, sin(a) * sp),
+                    color = if (isWater) Color3(0.72f, 0.78f, 0.86f) else Color3(0.46f, 0.44f, 0.41f),
+                    life = 0.22f + Random.nextFloat() * 0.18f,
+                    maxLife = 0.40f,
+                    size = if (isWater) 0.038f + Random.nextFloat() * 0.025f else 0.065f + Random.nextFloat() * 0.04f,
+                    gravity = if (isWater) 8.5f else 3.2f
+                )
+            )
+        }
+    }
+
     /** Godot RayCast3D crosshair acquisition + automatic firing on zombies. */
     private fun updateCrosshairRayCastAndAutoFire() {
         val hit = castAimRay(activeWeapon.range)
-        if (hit != null) {
-            targetLockedZombieId = hit.zombie.id
+        val lockedZombie = hit?.zombie
+        if (hit != null && lockedZombie != null) {
+            targetLockedZombieId = lockedZombie.id
             targetLockedHeadshot = hit.isHeadshot
         } else {
             targetLockedZombieId = null
             targetLockedHeadshot = false
         }
 
-        val shouldFire = isManualFiring || (autoFireEnabled && hit != null && !buildModeActive)
-        if (!shouldFire || isReloading || fireCooldown > 0f) return
+        val shouldFire = isManualFiring || (autoFireEnabled && lockedZombie != null && !buildModeActive)
+        if (!shouldFire || isReloading || weaponSwapProgress > 0.001f || fireCooldown > 0f) return
 
         val curMag = magAmmo[activeWeapon] ?: 0
         if (curMag <= 0) {
@@ -831,10 +1130,14 @@ class BioRuinWorld {
     }
 
     private data class RayHit(
-        val zombie: ZombieNode,
+        val zombie: ZombieNode?,
         val distance: Float,
         val hitPos: Vec3,
-        val isHeadshot: Boolean
+        val isHeadshot: Boolean,
+        val hitWallOrCar: Boolean = false,
+        val rayDirX: Float = 0f,
+        val rayDirY: Float = 0f,
+        val rayDirZ: Float = 1f
     )
 
     private fun castAimRay(maxRange: Float, spreadYawDeg: Float = 0f, spreadPitchDeg: Float = 0f): RayHit? {
@@ -848,13 +1151,18 @@ class BioRuinWorld {
             Vec3(sin(yRad).toFloat() * cp, sin(pRad).toFloat(), cos(yRad).toFloat() * cp)
         }
 
-        // First find closest wall/building occlusion distance so we don't shoot through buildings
+        // First find closest wall/building/car occlusion distance so bullets impact concrete/steel realistically!
         var maxDist = maxRange
+        var wallHitDist: Float? = null
         for (prop in staticProps) {
-            if (!prop.isBuilding) continue
             val t = raySphereXZ(origin.x, origin.z, dir.x, dir.z, prop.x, prop.z, prop.collisionRadius)
             if (t != null && t > 0.5f && t < maxDist) {
-                maxDist = t
+                val hy = origin.y + dir.y * t
+                val maxPropY = if (prop.isBuilding) 8.5f else 1.55f
+                if (hy in 0.05f..maxPropY) {
+                    maxDist = t
+                    wallHitDist = t
+                }
             }
         }
 
@@ -878,11 +1186,28 @@ class BioRuinWorld {
                 val headMinY = if (z.kind.isBrute) 1.55f else 1.32f
                 val isHead = hitY >= headMinY
                 if (bestHit == null || proj < bestHit.distance) {
-                    bestHit = RayHit(z, proj, Vec3(hitX, hitY, hitZ), isHead)
+                    bestHit = RayHit(z, proj, Vec3(hitX, hitY, hitZ), isHead, false, dir.x, dir.y, dir.z)
                 }
             }
         }
-        return bestHit
+        if (bestHit != null) return bestHit
+        if (wallHitDist != null) {
+            return RayHit(
+                zombie = null,
+                distance = wallHitDist,
+                hitPos = Vec3(
+                    origin.x + dir.x * wallHitDist,
+                    (origin.y + dir.y * wallHitDist).coerceAtLeast(0.08f),
+                    origin.z + dir.z * wallHitDist
+                ),
+                isHeadshot = false,
+                hitWallOrCar = true,
+                rayDirX = dir.x,
+                rayDirY = dir.y,
+                rayDirZ = dir.z
+            )
+        }
+        return null
     }
 
     private fun fireActiveWeapon() {
@@ -891,12 +1216,17 @@ class BioRuinWorld {
         magAmmo[w] = max(0, curMag)
         fireCooldown = w.fireInterval
         weaponRecoilAnim = 1.0f
+        recentCombatTimer = 3.2f
+        backpackSpringY.impulse(if (w == WeaponType.SHOTGUN) 3.6f else 1.5f)
         muzzleFlashTimer = 0.055f
 
         val muzzleX = playerX + camera.forwardDir.x * 0.85f + camera.rightDir.x * 0.18f
         val muzzleY = (1.46f - crouchBlend * 0.44f) + camera.forwardDir.y * 0.45f
         val muzzleZ = playerZ + camera.forwardDir.z * 0.85f + camera.rightDir.z * 0.18f
         muzzleFlashPos.set(muzzleX, muzzleY, muzzleZ)
+
+        // Eject physical brass shell casing / red 12G shotgun hull from weapon breech!
+        ejectShellCasing(w, muzzleX - camera.forwardDir.x * 0.42f, muzzleY, muzzleZ - camera.forwardDir.z * 0.42f)
 
         val dmgMult = 1f + weaponModLevel * 0.20f
         // Tactical crouch stabilizes aim spread by 38%!
@@ -912,12 +1242,12 @@ class BioRuinWorld {
             val endX: Float
             val endY: Float
             val endZ: Float
-            if (hit != null) {
+            val targetZ = hit?.zombie
+            if (hit != null && targetZ != null) {
                 anyHit = true
                 if (hit.isHeadshot) anyHead = true
                 val crit = if (hit.isHeadshot) 1.75f else 1.0f
                 val dmg = w.damagePerPellet * dmgMult * crit
-                val targetZ = hit.zombie
                 targetZ.hp -= dmg
                 targetZ.hitFlash = 1f
 
@@ -932,54 +1262,86 @@ class BioRuinWorld {
                     lateralHit > 0.14f -> 3
                     else -> 0
                 }
-                targetZ.hitFlinch = if (hit.isHeadshot || w == WeaponType.SHOTGUN) 1.0f else 0.78f
+                targetZ.hitFlinch = if (hit.isHeadshot || w == WeaponType.SHOTGUN) 1.0f else 0.82f
 
-                // Ballistic stagger knockback along shot vector
+                // Heavy ballistic momentum knockback along actual shot vector (stronger at close range!)
+                val closeRangeBoost = (1.35f - (hit.distance / 28f)).coerceIn(0.85f, 1.45f)
                 val kb = when {
-                    w == WeaponType.SHOTGUN -> 0.42f
-                    hit.isHeadshot -> 0.24f
-                    else -> 0.14f
+                    w == WeaponType.SHOTGUN -> 0.56f * closeRangeBoost
+                    hit.isHeadshot -> 0.32f * closeRangeBoost
+                    else -> 0.19f * closeRangeBoost
                 }
-                targetZ.x += camera.forwardDir.x * kb
-                targetZ.z += camera.forwardDir.z * kb
+                val resolvedKb = resolveObstacleCollision(
+                    targetZ.x + hit.rayDirX * kb,
+                    targetZ.z + hit.rayDirZ * kb,
+                    targetZ.kind.radius,
+                    collideWalls = true
+                )
+                targetZ.x = resolvedKb.first
+                targetZ.z = resolvedKb.second
 
                 endX = hit.hitPos.x
                 endY = hit.hitPos.y
                 endZ = hit.hitPos.z
-                spawnBurst(
-                    endX, endY, endZ,
-                    if (hit.isHeadshot) Color3(1f, 0.82f, 0.22f) else Color3(0.86f, 0.14f, 0.18f),
-                    if (w == WeaponType.SHOTGUN) 3 else 6
+
+                val isFatal = targetZ.hp <= 0f && !targetZ.isDying
+                // Heavy realistic directional arterial blood jet + exit mist + asphalt splatters!
+                spawnArterialBloodSpray(
+                    hitX = endX,
+                    hitY = endY,
+                    hitZ = endZ,
+                    dirX = hit.rayDirX,
+                    dirY = hit.rayDirY,
+                    dirZ = hit.rayDirZ,
+                    isHeadshot = hit.isHeadshot,
+                    isShotgun = w == WeaponType.SHOTGUN,
+                    isKill = isFatal
                 )
 
-                if (targetZ.hp <= 0f && !targetZ.isDying) {
+                if (isFatal) {
                     if (hit.isHeadshot) headshots++
-                    triggerZombieDeathCollapse(targetZ, ballisticKnockback = hit.isHeadshot || w == WeaponType.SHOTGUN)
+                    triggerZombieDeathCollapse(
+                        z = targetZ,
+                        ballisticKnockback = hit.isHeadshot || w == WeaponType.SHOTGUN,
+                        shotDirX = hit.rayDirX,
+                        shotDirZ = hit.rayDirZ
+                    )
                 }
+            } else if (hit != null && hit.hitWallOrCar) {
+                endX = hit.hitPos.x
+                endY = hit.hitPos.y
+                endZ = hit.hitPos.z
+                // Concrete/steel ballistic ricochet sparks & debris!
+                spawnImpactSparks(endX, endY, endZ, -hit.rayDirX, -hit.rayDirZ)
             } else {
                 endX = muzzleX + camera.forwardDir.x * w.range
                 endY = (muzzleY + camera.forwardDir.y * w.range).coerceAtLeast(0.05f)
                 endZ = muzzleZ + camera.forwardDir.z * w.range
             }
 
-            // Spawn fast luminous 3D bullet tracer
+            // Spawn high-velocity ballistic 3D bullet tracer with real gravity drop!
             val dx = endX - muzzleX
             val dy = endY - muzzleY
             val dz = endZ - muzzleZ
             val len = sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(0.5f)
-            val spd = 72f
+            val spd = when (w) {
+                WeaponType.ASSAULT_RIFLE -> 86f
+                WeaponType.SHOTGUN -> 64f
+                WeaponType.PISTOL -> 72f
+            }
             tracers.add(
                 TracerNode(
-                    x = muzzleX + (dx / len) * 0.6f,
-                    y = muzzleY + (dy / len) * 0.6f,
-                    z = muzzleZ + (dz / len) * 0.6f,
+                    x = muzzleX + (dx / len) * 0.55f,
+                    y = muzzleY + (dy / len) * 0.55f,
+                    z = muzzleZ + (dz / len) * 0.55f,
                     vx = (dx / len) * spd,
                     vy = (dy / len) * spd,
                     vz = (dz / len) * spd,
                     yawDeg = Math.toDegrees(atan2(dx.toDouble(), dz.toDouble())).toFloat(),
                     pitchDeg = -Math.toDegrees(atan2(dy.toDouble(), hypot(dx, dz).toDouble())).toFloat(),
                     fromTurret = false,
-                    life = (len / spd).coerceIn(0.04f, 0.38f)
+                    life = (len / spd).coerceIn(0.035f, 0.42f),
+                    gravity = 9.8f
                 )
             )
         }
@@ -992,11 +1354,243 @@ class BioRuinWorld {
         // Camera recoil kick + subtle horizontal sway
         val adsRec = if (isAds) 0.65f else 1.0f
         camera.addRecoil(w.recoilPitch * adsRec, (Random.nextFloat() * 2f - 1f) * 0.45f * adsRec)
-        camera.addShake(if (w == WeaponType.SHOTGUN) 0.26f else 0.08f)
+        camera.addShake(if (w == WeaponType.SHOTGUN) 0.28f else 0.085f)
 
         // Auto-reload if magazine empty
         if (curMag <= 0 && (reserveAmmo[w] ?: 0) > 0) {
             triggerReload()
+        }
+    }
+
+    private fun ejectShellCasing(weapon: WeaponType, ex: Float, ey: Float, ez: Float) {
+        if (particles.size > 320) return
+        val sideSpd = 1.6f + Random.nextFloat() * 1.1f
+        val backSpd = -0.35f - Random.nextFloat() * 0.55f
+        val isShotgun = weapon == WeaponType.SHOTGUN
+        particles.add(
+            Particle3D(
+                position = Vec3(ex + camera.rightDir.x * 0.16f, ey, ez + camera.rightDir.z * 0.16f),
+                velocity = Vec3(
+                    playerVx + camera.rightDir.x * sideSpd + camera.forwardDir.x * backSpd,
+                    1.65f + Random.nextFloat() * 0.9f,
+                    playerVz + camera.rightDir.z * sideSpd + camera.forwardDir.z * backSpd
+                ),
+                color = if (isShotgun) Color3(0.76f, 0.12f, 0.10f) else Color3(0.95f, 0.78f, 0.30f),
+                life = 0.85f + Random.nextFloat() * 0.35f,
+                maxLife = 1.20f,
+                size = if (isShotgun) 0.048f else 0.032f,
+                gravity = 13.5f,
+                bounceFloor = true,
+                isBloodDrop = false
+            )
+        )
+    }
+
+    private fun spawnImpactSparks(x: Float, y: Float, z: Float, normalX: Float, normalZ: Float) {
+        if (particles.size > 310) return
+        repeat(7) { idx ->
+            val spreadX = (Random.nextFloat() * 2f - 1f) * 2.2f
+            val spreadZ = (Random.nextFloat() * 2f - 1f) * 2.2f
+            val isSpark = idx < 4
+            particles.add(
+                Particle3D(
+                    position = Vec3(x, y, z),
+                    velocity = Vec3(
+                        normalX * (2.5f + Random.nextFloat() * 3.5f) + spreadX,
+                        1.4f + Random.nextFloat() * 2.8f,
+                        normalZ * (2.5f + Random.nextFloat() * 3.5f) + spreadZ
+                    ),
+                    color = if (isSpark) Color3(1.0f, 0.78f, 0.28f) else Color3(0.55f, 0.54f, 0.50f),
+                    life = if (isSpark) 0.22f + Random.nextFloat() * 0.14f else 0.38f + Random.nextFloat() * 0.20f,
+                    maxLife = 0.55f,
+                    size = if (isSpark) 0.042f else 0.095f,
+                    gravity = if (isSpark) 11.5f else 3.2f,
+                    bounceFloor = isSpark
+                )
+            )
+        }
+    }
+
+    /**
+     * Heavy Realistic Multi-Layer Arterial Blood System:
+     * 1. High-velocity directional exit-wound arterial droplets pulled by gravity
+     * 2. Fine dark-crimson aerosol impact mist
+     * 3. Brutal headshot arterial geyser & close-range shotgun spray cone
+     * 4. Instant elongated wet blood splatters projected onto asphalt behind target
+     */
+    private fun spawnArterialBloodSpray(
+        hitX: Float,
+        hitY: Float,
+        hitZ: Float,
+        dirX: Float,
+        dirY: Float,
+        dirZ: Float,
+        isHeadshot: Boolean,
+        isShotgun: Boolean,
+        isKill: Boolean
+    ) {
+        val dropCount = when {
+            isHeadshot && isKill -> 28
+            isHeadshot -> 20
+            isShotgun -> 10 // multiplied by 6 pellets -> up to 60 total!
+            isKill -> 22
+            else -> 13
+        }
+        val mistCount = when {
+            isHeadshot -> 7
+            isShotgun -> 3
+            else -> 4
+        }
+
+        // 1. Directional High-Velocity Gravity-Pulled Arterial Spray Jet!
+        val canSpawnDrops = (340 - particles.size).coerceAtLeast(0)
+        val actualDrops = min(dropCount, canSpawnDrops)
+        repeat(actualDrops) { idx ->
+            val isBackSpray = idx < (actualDrops * 0.78f).toInt()
+            val cone = if (isHeadshot) 0.58f else if (isShotgun) 0.65f else 0.42f
+            val jetSpd = if (isBackSpray) {
+                (3.8f + Random.nextFloat() * (if (isHeadshot) 5.8f else 4.2f))
+            } else {
+                // Entry blowback micro-spray back toward shooter
+                -(1.2f + Random.nextFloat() * 2.2f)
+            }
+            val vx = dirX * jetSpd + (Random.nextFloat() * 2f - 1f) * cone * 3.8f
+            val vy = dirY * jetSpd * 0.6f + (if (isHeadshot) 2.2f else 0.9f) + Random.nextFloat() * (if (isHeadshot) 3.4f else 2.2f)
+            val vz = dirZ * jetSpd + (Random.nextFloat() * 2f - 1f) * cone * 3.8f
+
+            // Authentic biological arterial/venous crimson spectrum (never neon!)
+            val shadeRoll = Random.nextFloat()
+            val bloodCol = when {
+                shadeRoll < 0.38f -> Color3(0.42f, 0.018f, 0.022f) // deep dark venous
+                shadeRoll < 0.80f -> Color3(0.68f, 0.032f, 0.030f) // rich arterial crimson
+                else -> Color3(0.24f, 0.010f, 0.014f)              // coagulated dark clot droplet
+            }
+            particles.add(
+                Particle3D(
+                    position = Vec3(
+                        hitX + (Random.nextFloat() - 0.5f) * 0.14f,
+                        hitY + (Random.nextFloat() - 0.5f) * 0.14f,
+                        hitZ + (Random.nextFloat() - 0.5f) * 0.14f
+                    ),
+                    velocity = Vec3(vx, vy, vz),
+                    color = bloodCol,
+                    life = 0.45f + Random.nextFloat() * 0.42f,
+                    maxLife = 0.88f,
+                    size = 0.042f + Random.nextFloat() * (if (isHeadshot) 0.078f else 0.058f),
+                    gravity = 11.8f + Random.nextFloat() * 3.2f,
+                    bounceFloor = false,
+                    isBloodDrop = true
+                )
+            )
+        }
+
+        // 2. Fine Dark-Crimson Aerosol Impact Mist
+        val canSpawnMist = (348 - particles.size).coerceAtLeast(0)
+        repeat(min(mistCount, canSpawnMist)) {
+            val sp = 0.9f + Random.nextFloat() * 1.8f
+            particles.add(
+                Particle3D(
+                    position = Vec3(hitX, hitY, hitZ),
+                    velocity = Vec3(
+                        dirX * sp + (Random.nextFloat() - 0.5f) * 1.4f,
+                        0.45f + Random.nextFloat() * 0.95f,
+                        dirZ * sp + (Random.nextFloat() - 0.5f) * 1.4f
+                    ),
+                    color = Color3(0.48f, 0.025f, 0.028f),
+                    life = 0.24f + Random.nextFloat() * 0.18f,
+                    maxLife = 0.44f,
+                    size = 0.14f + Random.nextFloat() * 0.10f,
+                    gravity = 2.4f,
+                    bounceFloor = false,
+                    isBloodDrop = false
+                )
+            )
+        }
+
+        // 3. Project instant directional wet blood splatters onto the asphalt behind the wound!
+        val shotYawRad = atan2(dirX.toDouble(), dirZ.toDouble()).toFloat()
+        val splatterCount = when {
+            isHeadshot -> 2
+            isShotgun -> if (Random.nextFloat() < 0.55f) 1 else 0
+            isKill -> 2
+            else -> 1
+        }
+        repeat(splatterCount) { idx ->
+            val throwDist = (0.75f + Random.nextFloat() * 1.55f) * (if (isHeadshot) 1.35f else 1.0f) + idx * 0.55f
+            val sideJitter = (Random.nextFloat() * 2f - 1f) * 0.45f
+            val sx = hitX + dirX * throwDist - dirZ * sideJitter
+            val sz = hitZ + dirZ * throwDist + dirX * sideJitter
+            val radW = 0.36f + Random.nextFloat() * 0.36f
+            val radL = radW * (1.35f + Random.nextFloat() * 0.65f) // elongated along bullet exit vector!
+            addBloodDecal(
+                x = sx,
+                z = sz,
+                rotY = shotYawRad + (Random.nextFloat() - 0.5f) * 0.35f,
+                startRadX = radW * 0.65f,
+                startRadZ = radL * 0.65f,
+                targetRadX = radW,
+                targetRadZ = radL,
+                growRate = 1.6f,
+                alpha = 0.86f + Random.nextFloat() * 0.12f,
+                isKillPool = false
+            )
+        }
+    }
+
+    private fun addBloodDecal(
+        x: Float,
+        z: Float,
+        rotY: Float,
+        startRadX: Float,
+        startRadZ: Float,
+        targetRadX: Float,
+        targetRadZ: Float,
+        growRate: Float,
+        alpha: Float,
+        isKillPool: Boolean
+    ) {
+        val d = bloodDecals[nextBloodDecalIdx]
+        nextBloodDecalIdx = (nextBloodDecalIdx + 1) % bloodDecals.size
+        d.x = x.coerceIn(-WORLD_HALF_SIZE + 1f, WORLD_HALF_SIZE - 1f)
+        d.z = z.coerceIn(-WORLD_HALF_SIZE + 1f, WORLD_HALF_SIZE - 1f)
+        d.rotY = rotY
+        d.radiusX = startRadX
+        d.radiusZ = startRadZ
+        d.targetRadiusX = targetRadX
+        d.targetRadiusZ = targetRadZ
+        d.growRate = growRate
+        d.alpha = alpha
+        d.wetness = 1.0f
+        d.variant = Random.nextFloat()
+        d.age = 0f
+        d.active = true
+        d.isKillPool = isKillPool
+    }
+
+    private fun clearBloodDecals() {
+        for (i in bloodDecals.indices) {
+            bloodDecals[i].active = false
+        }
+        nextBloodDecalIdx = 0
+    }
+
+    private fun updateBloodDecals(dt: Float) {
+        for (i in bloodDecals.indices) {
+            val d = bloodDecals[i]
+            if (!d.active) continue
+            d.age += dt
+            if (d.radiusX < d.targetRadiusX) {
+                d.radiusX = min(d.targetRadiusX, d.radiusX + d.growRate * dt)
+            }
+            if (d.radiusZ < d.targetRadiusZ) {
+                d.radiusZ = min(d.targetRadiusZ, d.radiusZ + d.growRate * dt)
+            }
+            // Fresh blood stays glossy wet for a long time on rain-slicked asphalt
+            d.wetness = (1.0f - (d.age / 65f) * 0.35f).coerceIn(0.62f, 1.0f)
+            if (d.age > 95f) {
+                d.alpha = max(0f, d.alpha - dt * 0.08f)
+                if (d.alpha <= 0.01f) d.active = false
+            }
         }
     }
 
@@ -1240,11 +1834,17 @@ class BioRuinWorld {
                                 vx = dx * inv * 60f, vy = 0f, vz = dz * inv * 60f,
                                 yawDeg = aimDeg, pitchDeg = 0f,
                                 fromTurret = true,
-                                life = (bestDist / 60f).coerceIn(0.05f, 0.35f)
+                                life = (bestDist / 60f).coerceIn(0.05f, 0.35f),
+                                gravity = 0f
                             )
                         )
+                        spawnArterialBloodSpray(
+                            hitX = target.x, hitY = 1.15f, hitZ = target.z,
+                            dirX = dx * inv, dirY = 0f, dirZ = dz * inv,
+                            isHeadshot = false, isShotgun = false, isKill = target.hp <= 0f
+                        )
                         if (target.hp <= 0f && !target.isDying) {
-                            triggerZombieDeathCollapse(target, ballisticKnockback = false)
+                            triggerZombieDeathCollapse(target, ballisticKnockback = false, shotDirX = dx * inv, shotDirZ = dz * inv)
                         }
                         st.fireCooldown = max(0.30f, 0.68f / (1f + turretLevel * 0.22f))
                     }
@@ -1253,11 +1853,46 @@ class BioRuinWorld {
         }
     }
 
-    private fun triggerZombieDeathCollapse(z: ZombieNode, ballisticKnockback: Boolean) {
+    private fun triggerZombieDeathCollapse(
+        z: ZombieNode,
+        ballisticKnockback: Boolean,
+        shotDirX: Float = 0f,
+        shotDirZ: Float = 0f
+    ) {
         z.isDying = true
         z.deathProgress = 0f
-        z.deathLingerTimer = 1.65f
+        z.deathLingerTimer = 2.2f
         z.deathStyle = if (ballisticKnockback) 0 else 1
+
+        // Spawn expanding glossy wet blood pool underneath the dying zombie!
+        val poolOffsetX = shotDirX * 0.42f
+        val poolOffsetZ = shotDirZ * 0.42f
+        val targetRad = if (z.kind.isBrute) 1.75f else (1.08f + Random.nextFloat() * 0.44f)
+        addBloodDecal(
+            x = z.x + poolOffsetX,
+            z = z.z + poolOffsetZ,
+            rotY = Random.nextFloat() * (2f * PI.toFloat()),
+            startRadX = 0.24f,
+            startRadZ = 0.24f,
+            targetRadX = targetRad,
+            targetRadZ = targetRad * (0.90f + Random.nextFloat() * 0.25f),
+            growRate = 0.34f,
+            alpha = 0.96f,
+            isKillPool = true
+        )
+        // Secondary satellite blood pool from torso/head landing
+        addBloodDecal(
+            x = z.x + poolOffsetX * 1.9f + (Random.nextFloat() - 0.5f) * 0.45f,
+            z = z.z + poolOffsetZ * 1.9f + (Random.nextFloat() - 0.5f) * 0.45f,
+            rotY = Random.nextFloat() * (2f * PI.toFloat()),
+            startRadX = 0.20f,
+            startRadZ = 0.20f,
+            targetRadX = targetRad * 0.68f,
+            targetRadZ = targetRad * 0.78f,
+            growRate = 0.42f,
+            alpha = 0.90f,
+            isKillPool = false
+        )
         onZombieKilled(z)
     }
 
@@ -1382,7 +2017,8 @@ class BioRuinWorld {
         zombiesKilled++
         ammoParts += z.kind.ammoPartsReward
         scrap += z.kind.scrapReward
-        spawnBurst(z.x, 1.0f, z.z, Color3(0.84f, 0.14f, 0.18f), 12)
+        // Brutal final arterial blood burst upon death collapse!
+        spawnBurst(z.x, 0.85f, z.z, Color3(0.55f, 0.025f, 0.028f), 16)
         if (Random.nextFloat() < 0.36f) {
             resources.add(
                 ResourceNode(
@@ -1402,11 +2038,15 @@ class BioRuinWorld {
         val iter = tracers.iterator()
         while (iter.hasNext()) {
             val t = iter.next()
+            if (t.gravity > 0f) {
+                t.vy -= t.gravity * dt
+                t.pitchDeg = -Math.toDegrees(atan2(t.vy.toDouble(), hypot(t.vx, t.vz).toDouble())).toFloat()
+            }
             t.x += t.vx * dt
             t.y += t.vy * dt
             t.z += t.vz * dt
             t.life -= dt
-            if (t.life <= 0f) iter.remove()
+            if (t.life <= 0f || t.y <= 0.03f) iter.remove()
         }
     }
 
@@ -1420,14 +2060,49 @@ class BioRuinWorld {
                 continue
             }
             pt.position.x += pt.velocity.x * dt
-            pt.position.y = max(0.06f, pt.position.y + pt.velocity.y * dt)
             pt.position.z += pt.velocity.z * dt
-            pt.velocity.y -= 9.5f * dt
+            val nextY = pt.position.y + pt.velocity.y * dt
+            if (nextY <= 0.035f) {
+                if (pt.bounceFloor && abs(pt.velocity.y) > 0.7f) {
+                    // Brass shell casings & hot ricochet sparks bounce crisply on wet asphalt!
+                    pt.position.y = 0.04f
+                    pt.velocity.y = -pt.velocity.y * 0.42f
+                    pt.velocity.x *= 0.68f
+                    pt.velocity.z *= 0.68f
+                } else {
+                    if (pt.isBloodDrop && abs(pt.velocity.y) > 1.8f && Random.nextFloat() < 0.24f) {
+                        // Flying arterial droplet paints a satellite micro-splatter right where it hits asphalt!
+                        val r = 0.16f + Random.nextFloat() * 0.22f
+                        addBloodDecal(
+                            x = pt.position.x,
+                            z = pt.position.z,
+                            rotY = Random.nextFloat() * (2f * PI.toFloat()),
+                            startRadX = r * 0.8f,
+                            startRadZ = r * 0.8f,
+                            targetRadX = r,
+                            targetRadZ = r * (0.95f + Random.nextFloat() * 0.35f),
+                            growRate = 1.2f,
+                            alpha = 0.82f,
+                            isKillPool = false
+                        )
+                    }
+                    pt.position.y = 0.035f
+                    pt.velocity.x *= 0.2f
+                    pt.velocity.y = 0f
+                    pt.velocity.z *= 0.2f
+                    if (pt.isBloodDrop) {
+                        pt.life = min(pt.life, 0.06f)
+                    }
+                }
+            } else {
+                pt.position.y = nextY
+                pt.velocity.y -= pt.gravity * dt
+            }
         }
     }
 
     private fun spawnBurst(x: Float, y: Float, z: Float, color: Color3, count: Int) {
-        if (particles.size > 95) return
+        if (particles.size > 315) return
         repeat(count) {
             val a = Random.nextFloat() * (2f * PI.toFloat())
             val sp = 1.4f + Random.nextFloat() * 3.8f
@@ -1438,7 +2113,8 @@ class BioRuinWorld {
                     color = color,
                     life = 0.35f + Random.nextFloat() * 0.25f,
                     maxLife = 0.6f,
-                    size = 0.12f + Random.nextFloat() * 0.12f
+                    size = 0.085f + Random.nextFloat() * 0.085f,
+                    gravity = 10.5f
                 )
             )
         }
@@ -1662,6 +2338,14 @@ class BioRuinWorld {
             }
             dots.add(MapEntityDot(s.x, s.z, k, s.type.radius))
         }
+        var bloodDotsAdded = 0
+        for (i in bloodDecals.indices) {
+            val d = bloodDecals[i]
+            if (d.active && d.isKillPool && d.age < 60f && bloodDotsAdded < 18) {
+                dots.add(MapEntityDot(d.x, d.z, MapDotKind.BLOOD_ZONE, d.radiusX))
+                bloodDotsAdded++
+            }
+        }
         var aliveZombies = 0
         for (z in zombies) {
             if (z.isDying) continue
@@ -1689,6 +2373,8 @@ class BioRuinWorld {
             maxHp = playerMaxHp,
             stamina = stamina,
             isCrouching = isCrouching,
+            combatAlertBlend = combatAlertBlend,
+            isSwappingWeapon = weaponSwapProgress > 0.001f,
             currentFps = liveFps,
             frameTimeMs = liveFrameTimeMs,
             cameraMode = camera.mode,
@@ -1738,6 +2424,15 @@ class BioRuinWorld {
 
     fun getWorldTime(): Float = worldTime
 
+    /** Continuous 0 (Day) -> 1 (Night) atmospheric blend factor for the seamless 360° Sky Dome. */
+    fun getNightFactor(): Float = when {
+        timeOfDay < 0.44f -> 0f
+        timeOfDay < 0.65f -> ((timeOfDay - 0.44f) / 0.21f).coerceIn(0f, 1f)
+        timeOfDay < 0.86f -> 1f
+        timeOfDay < 0.98f -> (1f - (timeOfDay - 0.86f) / 0.12f).coerceIn(0f, 1f)
+        else -> 0f
+    }
+
     private fun showBanner(msg: String, danger: Boolean, duration: Float) {
         bannerText = msg
         bannerDanger = danger
@@ -1745,6 +2440,13 @@ class BioRuinWorld {
     }
 
     private fun hypot(dx: Float, dz: Float): Float = sqrt(dx * dx + dz * dz)
+
+    private fun wrapAngleDeg(deg: Float): Float {
+        var a = deg % 360f
+        if (a > 180f) a -= 360f
+        if (a < -180f) a += 360f
+        return a
+    }
 
     private fun lerpAngleDeg(from: Float, to: Float, t: Float): Float {
         var diff = (to - from) % 360f

@@ -113,9 +113,15 @@ fun InteractiveRadarMinimap(
                     drawLine(gridCol, Offset(0f, size.height * f), Offset(size.width, size.height * f), 1f)
                 }
 
-                // Real-time Camera FOV Viewing Cone + Crouch Stealth Ring from Operator
+                // Real-time Camera FOV Viewing Cone (reacts to Combat / Alert / Stealth / Relaxed posture!) + Crouch Stealth Ring
                 val pp = toCanvas(hud.playerX, hud.playerZ)
-                drawCameraFovCone(pp, hud.cameraYawDeg, coneLen = 22.dp.toPx(), color = BioEmerald.copy(alpha = 0.28f))
+                val fovConeColor = when {
+                    hud.isAds || hud.isTargetLocked -> NecroticCrimson.copy(alpha = 0.34f)
+                    hud.isCrouching -> BioCyan.copy(alpha = 0.32f)
+                    hud.combatAlertBlend > 0.55f -> AmberFloodlight.copy(alpha = 0.30f)
+                    else -> BioEmerald.copy(alpha = 0.26f)
+                }
+                drawCameraFovCone(pp, hud.cameraYawDeg, coneLen = 22.dp.toPx(), color = fovConeColor)
                 if (hud.isCrouching) {
                     drawCircle(BioCyan.copy(alpha = 0.65f), 8.5f, pp, style = Stroke(width = 1.4f))
                 }
@@ -133,6 +139,7 @@ fun InteractiveRadarMinimap(
                         MapDotKind.FLOODLIGHT -> drawCircle(Color(0xFFFFE082), 2.5f, p)
                         MapDotKind.ZOMBIE -> drawCircle(NecroticCrimson.copy(alpha = 0.88f), 2.2f, p)
                         MapDotKind.BRUTE -> drawCircle(NecroticCrimson, 3.6f, p)
+                        MapDotKind.BLOOD_ZONE -> drawCircle(Color(0xFF7A0D14).copy(alpha = 0.45f), 2.8f, p)
                         MapDotKind.PLAYER -> {
                             drawCircle(BioEmerald, 4.0f, p)
                             drawCircle(FogWhite, 1.8f, p)
@@ -256,9 +263,15 @@ fun FullInteractiveWorldMapOverlay(
                             drawLine(gridCol, Offset(cx - halfSpan, gy), Offset(cx + halfSpan, gy), 1f)
                         }
 
-                        // Real-time Camera FOV Cone + Tactical Crouch Stealth Acoustic Ring
+                        // Real-time Camera FOV Cone (posture-reactive!) + Tactical Crouch Stealth Acoustic Ring
                         val playerScreen = worldToScreen(hud.playerX, hud.playerZ)
-                        drawCameraFovCone(playerScreen, hud.cameraYawDeg, coneLen = 44.dp.toPx() * zoom.coerceAtMost(1.8f), color = BioEmerald.copy(alpha = 0.24f))
+                        val fovConeColor = when {
+                            hud.isAds || hud.isTargetLocked -> NecroticCrimson.copy(alpha = 0.30f)
+                            hud.isCrouching -> BioCyan.copy(alpha = 0.28f)
+                            hud.combatAlertBlend > 0.55f -> AmberFloodlight.copy(alpha = 0.26f)
+                            else -> BioEmerald.copy(alpha = 0.24f)
+                        }
+                        drawCameraFovCone(playerScreen, hud.cameraYawDeg, coneLen = 44.dp.toPx() * zoom.coerceAtMost(1.8f), color = fovConeColor)
                         if (hud.isCrouching) {
                             val stealthR = (4.5f / worldHalf) * halfSpan
                             drawCircle(BioCyan.copy(alpha = 0.14f), stealthR, playerScreen)
@@ -292,6 +305,9 @@ fun FullInteractiveWorldMapOverlay(
                                 MapDotKind.BRUTE -> if (showThreats) {
                                     drawCircle(NecroticCrimson.copy(alpha = 0.3f), 9.dp.toPx(), pt)
                                     drawCircle(NecroticCrimson, 6.dp.toPx(), pt)
+                                }
+                                MapDotKind.BLOOD_ZONE -> if (showThreats) {
+                                    drawCircle(Color(0xFF8A0E18).copy(alpha = 0.32f), (dot.radius / worldHalf) * halfSpan * 1.4f + 2.dp.toPx(), pt)
                                 }
                                 MapDotKind.PLAYER -> {
                                     drawCircle(BioEmerald, 6.5.dp.toPx(), pt)
@@ -366,10 +382,16 @@ fun FullInteractiveWorldMapOverlay(
                                 Spacer(modifier = Modifier.height(3.dp))
                                 Text("POS X:${hud.playerX.roundToInt()}  Z:${hud.playerZ.roundToInt()}", style = MaterialTheme.typography.labelMedium, color = FogWhite)
                                 Text("HORDA: ${hud.zombiesAlive} • BASE: ${hud.structuresCount}", style = MaterialTheme.typography.labelSmall, color = ConcreteSlate)
+                                val postureColor = when {
+                                    hud.isAds || hud.isTargetLocked -> NecroticCrimson
+                                    hud.isCrouching -> BioCyan
+                                    hud.combatAlertBlend > 0.55f -> AmberFloodlight
+                                    else -> BioEmerald
+                                }
                                 Text(
-                                    text = if (hud.isCrouching) "POSTURA: FURTIVA (AGACHADO)" else "POSTURA: COMBATE (EM PÉ)",
+                                    text = "POSTURA: ${hud.tacticalPostureLabelPt()}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (hud.isCrouching) BioCyan else BioEmerald
+                                    color = postureColor
                                 )
                             }
                         }

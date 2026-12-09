@@ -30,8 +30,13 @@ class BioRuinRenderer(
 ) : GLSurfaceView.Renderer {
 
     private lateinit var meshLoader: ObjMeshLoader
+    private lateinit var skinnedMeshLoader: SkinnedMeshLoader
     private lateinit var textures: TextureAtlasManager
     private lateinit var shader: PbrShaderProgram
+    private lateinit var skyDomeShader: SkyDomeShader
+    private lateinit var bloodDecalShader: BloodDecalShader
+    private lateinit var skinnedHeroShader: SkinnedHeroShader
+    private lateinit var heroSkeleton: HeroSkeleton24B
     private lateinit var animator: HumanoidAnimator
 
     private var aspectRatio = 16f / 9f
@@ -231,9 +236,19 @@ class BioRuinRenderer(
         GLES30.glCullFace(GLES30.GL_BACK)
 
         meshLoader = ObjMeshLoader(context).also { it.preloadAll() }
-        textures = TextureAtlasManager(context).also { it.preloadAll() }
+        skinnedMeshLoader = SkinnedMeshLoader(context)
+        textures = TextureAtlasManager(context).also {
+            it.preloadAll()
+            it.preloadVelikanTextures(56)
+        }
         shader = PbrShaderProgram()
         shader.initRoadInstancing(meshLoader.getMesh(MeshId.GROUND_TILE))
+        skyDomeShader = SkyDomeShader()
+        bloodDecalShader = BloodDecalShader()
+        skinnedHeroShader = SkinnedHeroShader()
+        val heroSkinnedMesh = skinnedMeshLoader.load("models/velikan_hero_24b.skm2")
+        val fpsArmsMesh = skinnedMeshLoader.load("models/velikan_fps_arms.skm2")
+        heroSkeleton = HeroSkeleton24B(heroSkinnedMesh, fpsArmsMesh, meshLoader, textures, skinnedHeroShader, shader)
         animator = HumanoidAnimator(meshLoader, textures, shader)
         lastFrameNanos = System.nanoTime()
         fpsAccumNanos = 0L
@@ -304,6 +319,18 @@ class BioRuinRenderer(
             shader.drawInstancedRoad(
                 groundMesh, roadTex, matRoadHd, env, world.camera.eye,
                 lights, lightCount, vp, roadOffsetsXZ, roadCount
+            )
+
+            // === PASS 1B: INSTANCED GLOSSY WET BLOOD POOLS & ARTERIAL SPLATTERS (1 DRAW CALL!) ===
+            bloodDecalShader.drawInstancedBloodDecals(
+                bloodTexId = textures.getTextureId(TextureId.BLOOD_DECAL),
+                vpMatrix = vp,
+                env = env,
+                cameraPos = world.camera.eye,
+                lights = lights,
+                lightCount = lightCount,
+                decals = world.bloodDecals,
+                frustum = frustum
             )
 
             // === PASS 2: INSTANCED SOFT CONTACT AO SHADOWS (1 SINGLE DRAW CALL!) ===
@@ -437,13 +464,13 @@ class BioRuinRenderer(
                 }
             }
 
-            // 3E. 15-Bone Analytic 2-Bone IK Human Tactical Operator (3rd Person)
+            // 3E. 24-Bone Continuous High-Density GPU-Skinned TLOU Survivor (1 Draw Call + Tangent-Space PBR!)
             val reloadFrac = if (world.isReloading && world.reloadDuration > 0f) {
                 (1f - world.reloadTimer / world.reloadDuration).coerceIn(0f, 1f)
             } else 0f
 
             if (world.camera.modeBlend < 0.72f) {
-                animator.drawTacticalOperatorTPS(
+                heroSkeleton.drawHeroTPS(
                     x = world.playerX,
                     z = world.playerZ,
                     bodyYawDeg = world.bodyYawDeg,
@@ -458,17 +485,38 @@ class BioRuinRenderer(
                     leanPitchDeg = world.leanPitchDeg,
                     leanRollDeg = world.leanRollDeg,
                     breathTension = world.breathTension,
+                    combatAlertBlend = world.combatAlertBlend,
                     adsBlend = world.camera.adsBlend,
                     recoilKick = world.weaponRecoilAnim,
                     reloadProgress = reloadFrac,
+                    weaponSwapProgress = world.weaponSwapProgress,
+                    backpackSwayX = world.backpackSwayX,
+                    backpackSwayY = world.backpackSwayY,
                     turnPivotPulse = world.turnPivotPulse,
+                    leftFoot = world.leftFoot,
+                    rightFoot = world.rightFoot,
                     hitFlash = world.playerHitFlash,
                     weapon = world.activeWeapon,
+                    env = env,
+                    cameraPos = world.camera.eye,
+                    lights = lights,
+                    lightCount = lightCount,
                     vpMatrix = vp
                 )
             }
 
+            // === PASS 3F: SEAMLESS 360° POST-APOCALYPTIC SKY DOME (ZERO BOX SEAMS + EARLY-Z!) ===
+            skyDomeShader.draw(
+                skyTextureId = textures.getTextureId(TextureId.SKY_DOME),
+                viewMatrix = world.camera.viewMatrix,
+                projMatrix = world.camera.projectionMatrix,
+                env = env,
+                worldTimeSec = time,
+                nightFactor = world.getNightFactor()
+            )
+
             // === PASS 4: TRANSLUCENT / EMISSIVE (TRACERS, WAYPOINT SPIRE, HOLOGRAM, INSTANCED PARTICLES) ===
+            shader.bindEnvironment(env, world.camera.eye, lights, lightCount)
             GLES30.glEnable(GLES30.GL_BLEND)
             GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             GLES30.glDepthMask(false)
@@ -533,24 +581,28 @@ class BioRuinRenderer(
             GLES30.glDepthMask(true)
             GLES30.glDisable(GLES30.GL_BLEND)
 
-            // === PASS 5: FIRST-PERSON (FPS) ANIMATED VIEWMODEL (HANDS + FIREARM + SWAY + RELOAD) ===
+            // === PASS 5: FIRST-PERSON (FPS) CONTINUOUS SKINNED ARMS + FIREARM + SWAY + RELOAD + SWAP ===
             if (world.camera.modeBlend >= 0.72f) {
                 GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
                 val fpsEnv = env.copy(sunDirection = fpsSunDir, fogDensity = 0.0f)
                 val useFlash = world.muzzleFlashTimer > 0f
-                shader.bindEnvironment(fpsEnv, zeroOrigin, if (useFlash) fpsLightsList else emptyLightsList, if (useFlash) 1 else 0)
-                animator.drawFpsViewmodel(
+                heroSkeleton.drawHeroFPS(
                     weapon = world.activeWeapon,
                     speedRatio = world.speedRatio,
                     stridePhase = world.stridePhase,
                     idleTime = time,
                     crouchBlend = world.crouchBlend,
                     breathTension = world.breathTension,
+                    combatAlertBlend = world.combatAlertBlend,
                     lookDeltaYaw = world.camera.lookDeltaYaw,
                     lookDeltaPitch = world.camera.lookDeltaPitch,
                     adsBlend = world.camera.adsBlend,
                     recoilKick = world.weaponRecoilAnim,
                     reloadProgress = reloadFrac,
+                    weaponSwapProgress = world.weaponSwapProgress,
+                    env = fpsEnv,
+                    lights = if (useFlash) fpsLightsList else emptyLightsList,
+                    lightCount = if (useFlash) 1 else 0,
                     fpsProjMatrix = world.camera.fpsProjectionMatrix
                 )
             }

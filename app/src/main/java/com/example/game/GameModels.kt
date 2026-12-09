@@ -250,7 +250,8 @@ enum class MapDotKind {
     RESOURCE_AMMO,
     RESOURCE_SCRAP,
     RESOURCE_CONCRETE,
-    RUIN
+    RUIN,
+    BLOOD_ZONE
 }
 
 data class MapEntityDot(
@@ -289,6 +290,8 @@ data class GameHudState(
     val maxHp: Float = 120f,
     val stamina: Float = 100f,
     val isCrouching: Boolean = false,
+    val combatAlertBlend: Float = 0f,
+    val isSwappingWeapon: Boolean = false,
     val currentFps: Int = 60,
     val frameTimeMs: Float = 16.6f,
     val cameraMode: CameraMode = CameraMode.THIRD_PERSON,
@@ -344,5 +347,12 @@ data class GameHudState(
         WeaponType.ASSAULT_RIFLE -> rifleReserve
         WeaponType.SHOTGUN -> shotgunReserve
         WeaponType.PISTOL -> pistolReserve
+    }
+
+    fun tacticalPostureLabelPt(): String = when {
+        isAds || isTargetLocked -> "COMBATE (MIRA ATIVA)"
+        isCrouching -> "FURTIVA (AGACHADO)"
+        combatAlertBlend > 0.55f -> "ALERTA (HORDA PRÓXIMA)"
+        else -> "RELAXADA (EXPLORAÇÃO)"
     }
 }
