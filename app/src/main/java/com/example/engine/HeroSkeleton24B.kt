@@ -7,6 +7,7 @@ import com.example.game.WeaponType
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -69,6 +70,13 @@ class HeroSkeleton24B(
     private val finalQuats = FloatArray(BONE_COUNT * 4)
     private val blendScratchQ = FloatArray(8)
     private val mRollHandWeapon = FloatArray(16)
+
+    // Subtle Stance-Foot Horizontal Ground-Grip Stabilization (absorbs micro-slip ~10% without feeling glued!)
+    private var stanceFootBone = -1
+    private var stanceAnchorWorldX = 0f
+    private var stanceAnchorWorldZ = 0f
+    private var stanceGripCharX = 0f
+    private var stanceGripCharZ = 0f
 
     // Precomputed rest-pose orthonormal frames (3x3 column-major = 9 floats per bone) for aligned IK bones
     private val bindSegmentFrames = Array(BONE_COUNT) { FloatArray(9) }
@@ -175,7 +183,11 @@ class HeroSkeleton24B(
         cameraPos: Vec3,
         lights: List<OmniLight3D>,
         lightCount: Int,
-        vpMatrix: FloatArray
+        vpMatrix: FloatArray,
+        hipTurnOffsetDeg: Float = 0f,
+        upperAimYawDeg: Float = 0f,
+        headGlanceYawDeg: Float = 0f,
+        turnBankRollDeg: Float = 0f
     ) {
         val gait = locoGait.coerceIn(0f, 3f)
         val crouchW = smoothstep(crouchBlend.coerceIn(0f, 1f))
@@ -268,7 +280,51 @@ class HeroSkeleton24B(
             PoseBlender24B.blendQuatPoses(finalHips, finalQuats, tmpHipsA, tmpQuatsA, rollW, finalHips, finalQuats)
         }
 
-        // Reconstruct all 24 global bone matrices 100% purely from the FBX quaternions!
+        // =====================================================================
+        // LAYER 1F: TLOU OMNIDIRECTIONAL SKELETON3D LAYERING (PELVIS <-> SPINE <-> HEAD)
+        // - Combat/ADS Strafe: Pelvis & legs angle into diagonal/lateral/backpedal travel,
+        //   while spine & chest counter-rotate cleanly onto the crosshair!
+        // - Free 360° Mode: Whole body runs along travel direction with subtle curve banking
+        //   and natural TLOU head glance toward camera.
+        // =====================================================================
+        val omniMask = ((1f - rollW) * (1f - jumpW * 0.65f)).coerceIn(0f, 1f)
+        val effHipYaw = hipTurnOffsetDeg * omniMask
+        val effChestYaw = upperAimYawDeg * omniMask
+        val effHeadYaw = headGlanceYawDeg * omniMask
+        val effBankRoll = turnBankRollDeg * omniMask * (1f - crouchW * 0.45f)
+
+        if (abs(effHipYaw) > 0.15f || abs(effChestYaw) > 0.15f || abs(effHeadYaw) > 0.15f || abs(effBankRoll) > 0.15f) {
+            if (abs(effHipYaw) > 0.15f) {
+                val hRad = Math.toRadians(effHipYaw.toDouble())
+                val hc = cos(hRad).toFloat()
+                val hs = sin(hRad).toFloat()
+                val hx = finalHips[0]
+                val hz = finalHips[2]
+                finalHips[0] = hx * hc + hz * hs
+                finalHips[2] = -hx * hs + hz * hc
+            }
+
+            // Pelvis & Lower Body (Legs follow hip diagonal/strafe orientation cleanly)
+            applyBoneYawRoll(finalQuats, B_PELVIS, effHipYaw, effBankRoll * 0.30f)
+            for (b in B_THIGH_L..B_TOE_R) {
+                applyBoneYawRoll(finalQuats, b, effHipYaw, 0f)
+            }
+
+            // Progressive Spine Counter-Rotation (smooth lumbar -> thoracic -> chest lock onto aim!)
+            applyBoneYawRoll(finalQuats, B_SPINE_LOWER, lerp(effHipYaw, effChestYaw, 0.32f), effBankRoll * 0.68f)
+            applyBoneYawRoll(finalQuats, B_SPINE_MID, lerp(effHipYaw, effChestYaw, 0.68f), effBankRoll * 0.90f)
+            applyBoneYawRoll(finalQuats, B_SPINE_CHEST, effChestYaw, effBankRoll)
+            applyBoneYawRoll(finalQuats, B_BACKPACK, effChestYaw, effBankRoll)
+            for (b in B_CLAVICLE_L..B_HAND_R) {
+                applyBoneYawRoll(finalQuats, b, effChestYaw, effBankRoll)
+            }
+
+            // Neck & Head Aim Tracking / Free-Explore Glance
+            applyBoneYawRoll(finalQuats, B_NECK, lerp(effChestYaw, effHeadYaw, 0.48f), effBankRoll * 0.45f)
+            applyBoneYawRoll(finalQuats, B_HEAD, effHeadYaw, effBankRoll * 0.25f)
+        }
+
+        // Reconstruct all 24 global bone matrices preserving 100.0% of bind bone lengths!
         PoseBlender24B.buildGlobalPosesFromQuats(
             bindPos = bindPos,
             hipsDelta = finalHips,
@@ -277,20 +333,74 @@ class HeroSkeleton24B(
             extraPelvisY = 0f
         )
 
-        // Exact Ground-Contact Foot-Sole Clamp (prevents floor clipping while preserving pure FBX pose!)
+        // Exact Ground-Contact Foot-Sole Clamp + Subtle +10% Stance-Foot Anti-Slide Stabilization!
         val groundClampW = (1f - rollW) * (1f - jumpW)
         if (groundClampW > 0.01f) {
-            val minFootY = min(
-                min(globalPoses[B_FOOT_L * 16 + 13], globalPoses[B_FOOT_R * 16 + 13]),
-                min(globalPoses[B_TOE_L * 16 + 13], globalPoses[B_TOE_R * 16 + 13])
-            )
-            val targetMinY = 0.045f
+            val footLY = min(globalPoses[B_FOOT_L * 16 + 13], globalPoses[B_TOE_L * 16 + 13])
+            val footRY = min(globalPoses[B_FOOT_R * 16 + 13], globalPoses[B_TOE_R * 16 + 13])
+            val minFootY = min(footLY, footRY)
+            val targetMinY = 0.042f
             val liftY = (targetMinY - minFootY).coerceIn(-0.08f, 0.24f) * groundClampW
             if (abs(liftY) > 0.001f) {
                 for (b in 1 until BONE_COUNT) {
                     globalPoses[b * 16 + 13] += liftY
                 }
             }
+
+            // Subtle Stance-Foot Horizontal Ground-Grip Stabilization (prevents micro-skating without feeling glued!)
+            val isMovingGrounded = groundClampW > 0.65f && (gait > 0.06f || crouchMoveW > 0.06f)
+            if (isMovingGrounded) {
+                val activeFoot = if (footLY <= footRY) B_FOOT_L else B_FOOT_R
+                val activeFootY = min(footLY, footRY) + liftY
+                if (activeFootY < 0.115f) {
+                    val fCharX = globalPoses[activeFoot * 16 + 12]
+                    val fCharZ = globalPoses[activeFoot * 16 + 14]
+                    val yawRad = Math.toRadians(bodyYawDeg.toDouble())
+                    val cy = cos(yawRad).toFloat()
+                    val sy = sin(yawRad).toFloat()
+                    val fWorldX = x + fCharX * cy + fCharZ * sy
+                    val fWorldZ = z - fCharX * sy + fCharZ * cy
+
+                    if (activeFoot != stanceFootBone) {
+                        stanceFootBone = activeFoot
+                        stanceAnchorWorldX = fWorldX
+                        stanceAnchorWorldZ = fWorldZ
+                    } else {
+                        val errWx = stanceAnchorWorldX - fWorldX
+                        val errWz = stanceAnchorWorldZ - fWorldZ
+                        val errCharX = (errWx * cy - errWz * sy).coerceIn(-0.055f, 0.055f)
+                        val errCharZ = (errWx * sy + errWz * cy).coerceIn(-0.055f, 0.055f)
+                        val gripAlpha = 1f - exp((-14f * dt).toDouble()).toFloat()
+                        stanceGripCharX += (errCharX * 0.24f - stanceGripCharX) * gripAlpha
+                        stanceGripCharZ += (errCharZ * 0.24f - stanceGripCharZ) * gripAlpha
+                        // Gently relax anchor toward live foot so contact feels natural, never stiff or sticky!
+                        val anchorRelax = 1f - exp((-9.0f * dt).toDouble()).toFloat()
+                        stanceAnchorWorldX += (fWorldX - stanceAnchorWorldX) * anchorRelax
+                        stanceAnchorWorldZ += (fWorldZ - stanceAnchorWorldZ) * anchorRelax
+                    }
+                } else {
+                    stanceFootBone = -1
+                    val decay = exp((-12f * dt).toDouble()).toFloat()
+                    stanceGripCharX *= decay
+                    stanceGripCharZ *= decay
+                }
+            } else {
+                stanceFootBone = -1
+                val decay = exp((-14f * dt).toDouble()).toFloat()
+                stanceGripCharX *= decay
+                stanceGripCharZ *= decay
+            }
+
+            if (abs(stanceGripCharX) > 0.0004f || abs(stanceGripCharZ) > 0.0004f) {
+                for (b in 1 until BONE_COUNT) {
+                    globalPoses[b * 16 + 12] += stanceGripCharX
+                    globalPoses[b * 16 + 14] += stanceGripCharZ
+                }
+            }
+        } else {
+            stanceFootBone = -1
+            stanceGripCharX = 0f
+            stanceGripCharZ = 0f
         }
 
         // =====================================================================
@@ -682,6 +792,46 @@ class HeroSkeleton24B(
         } else {
             sampleOrIdentity(null, 0f, true, outHips, outQuats)
         }
+    }
+
+    /**
+     * Pre-multiplies a character-space unit quaternion [quats] at [boneIdx] by a Y-axis yaw
+     * and optional Z-axis roll rotation (zero allocations, exact unit-length preserved).
+     */
+    private fun applyBoneYawRoll(quats: FloatArray, boneIdx: Int, yawDeg: Float, rollDeg: Float) {
+        val o = boneIdx * 4
+        var bx = quats[o]
+        var by = quats[o + 1]
+        var bz = quats[o + 2]
+        var bw = quats[o + 3]
+
+        if (abs(rollDeg) > 0.05f) {
+            val hr = Math.toRadians(rollDeg.toDouble()) * 0.5
+            val az = sin(hr).toFloat()
+            val aw = cos(hr).toFloat()
+            val nx = aw * bx - az * by
+            val ny = aw * by + az * bx
+            val nz = aw * bz + az * bw
+            val nw = aw * bw - az * bz
+            bx = nx; by = ny; bz = nz; bw = nw
+        }
+
+        if (abs(yawDeg) > 0.05f) {
+            val hy = Math.toRadians(yawDeg.toDouble()) * 0.5
+            val ay = sin(hy).toFloat()
+            val aw = cos(hy).toFloat()
+            val nx = aw * bx + ay * bz
+            val ny = aw * by + ay * bw
+            val nz = aw * bz - ay * bx
+            val nw = aw * bw - ay * by
+            bx = nx; by = ny; bz = nz; bw = nw
+        }
+
+        val inv = 1f / sqrt(bx * bx + by * by + bz * bz + bw * bw).coerceAtLeast(1e-6f)
+        quats[o] = bx * inv
+        quats[o + 1] = by * inv
+        quats[o + 2] = bz * inv
+        quats[o + 3] = bw * inv
     }
 
     /**

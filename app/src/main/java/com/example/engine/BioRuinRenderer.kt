@@ -639,7 +639,11 @@ class BioRuinRenderer(
                     cameraPos = world.camera.eye,
                     lights = lights,
                     lightCount = lightCount,
-                    vpMatrix = vp
+                    vpMatrix = vp,
+                    hipTurnOffsetDeg = world.hipTurnOffsetDeg,
+                    upperAimYawDeg = world.upperAimYawDeg,
+                    headGlanceYawDeg = world.headGlanceYawDeg,
+                    turnBankRollDeg = world.turnBankRollDeg
                 )
             }
 
